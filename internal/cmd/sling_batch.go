@@ -3,12 +3,18 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
-	"github.com/steveyegge/gastown/internal/events"
+	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/git"
+	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/rig"
 	"github.com/steveyegge/gastown/internal/style"
+	"github.com/steveyegge/gastown/internal/tmux"
+	"github.com/steveyegge/gastown/internal/workspace"
 )
 
 // runBatchSling handles slinging multiple beads to a rig.
@@ -20,155 +26,180 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 			return fmt.Errorf("bead '%s' not found", beadID)
 		}
 	}
+	townRoot := filepath.Dir(townBeadsDir)
+	for _, beadID := range beadIDs {
+		if err := verifyBeadExistsInTargetRigDatabase(beadID, rigName, townRoot); err != nil {
+			return err
+		}
+	}
+
+	// Cross-rig guard: check all beads match the target rig before spawning (gt-myecw)
+	if !slingForce {
+		for _, beadID := range beadIDs {
+			prefix := beads.ExtractPrefix(beadID)
+			beadRig := beads.GetRigNameForPrefix(townRoot, prefix)
+			if prefix != "" && beadRig != "" && beadRig != rigName {
+				others := make([]string, 0, len(beadIDs)-1)
+				for _, id := range beadIDs {
+					if id != beadID {
+						others = append(others, id)
+					}
+				}
+				// Build the full command suggestion safely — avoid appending to
+				// beadIDs which may share a backing array with the caller's args.
+				allArgs := make([]string, len(beadIDs)+1)
+				copy(allArgs, beadIDs)
+				allArgs[len(beadIDs)] = rigName
+				return fmt.Errorf("bead %s (prefix %q) belongs to rig %q, but target is %q\n\n"+
+					"  Options:\n"+
+					"    1. Remove the mismatched bead from this batch:\n"+
+					"         gt sling %s\n"+
+					"    2. Sling the mismatched bead to its own rig:\n"+
+					"         gt sling %s %s\n"+
+					"    3. Use --force to override the cross-rig guard:\n"+
+					"         gt sling %s --force\n",
+					beadID, strings.TrimSuffix(prefix, "-"), beadRig, rigName,
+					strings.Join(others, " "),
+					beadID, beadRig,
+					strings.Join(allArgs, " "))
+			} else if err := checkCrossRigGuard(beadID, rigName+"/polecats/_", townRoot); err != nil {
+				// Fall back to generic guard for edge cases (empty prefix, town-level beads)
+				return err
+			}
+		}
+	}
+
+	// Issue #288: Auto-apply formula for batch sling (resolved via flags)
+	formulaName := resolveFormula(slingFormula, slingHookRawBead, filepath.Dir(townBeadsDir), rigName)
 
 	if slingDryRun {
 		fmt.Printf("%s Batch slinging %d beads to rig '%s':\n", style.Bold.Render("🎯"), len(beadIDs), rigName)
-		fmt.Printf("  Would cook mol-polecat-work formula once\n")
+		if formulaName != "" {
+			fmt.Printf("  Would cook %s formula once\n", formulaName)
+		} else {
+			fmt.Printf("  Would hook raw beads (no formula)\n")
+		}
 		for _, beadID := range beadIDs {
-			fmt.Printf("  Would spawn polecat and apply mol-polecat-work to: %s\n", beadID)
+			if formulaName != "" {
+				fmt.Printf("  Would spawn polecat and apply %s to: %s\n", formulaName, beadID)
+			} else {
+				fmt.Printf("  Would spawn polecat and hook raw: %s\n", beadID)
+			}
 		}
 		return nil
 	}
 
 	fmt.Printf("%s Batch slinging %d beads to rig '%s'...\n", style.Bold.Render("🎯"), len(beadIDs), rigName)
 
-	// Issue #288: Auto-apply mol-polecat-work for batch sling
-	// Cook once before the loop for efficiency
-	townRoot := filepath.Dir(townBeadsDir)
-	formulaName := "mol-polecat-work"
+	if slingMaxConcurrent > 0 {
+		fmt.Printf("  Spawn batch size: %d (spawns N, pauses, spawns N more)\n", slingMaxConcurrent)
+	}
+
+	// Cook formula once before the loop for efficiency
 	formulaCooked := false
 
+	// Pre-cook formula before the loop (batch optimization: cook once, instantiate many)
+	if formulaName != "" {
+		workDir := beads.ResolveHookDir(townRoot, beadIDs[0], "")
+		if err := CookFormula(formulaName, workDir, townRoot); err != nil {
+			fmt.Printf("  %s Could not pre-cook formula %s: %v\n", style.Dim.Render("Warning:"), formulaName, err)
+			// Fall back: each executeSling call will try to cook individually
+		} else {
+			formulaCooked = true
+		}
+	}
+
 	// Track results for summary
-	type slingResult struct {
+	type batchResult struct {
 		beadID  string
 		polecat string
 		success bool
 		errMsg  string
 	}
-	results := make([]slingResult, 0, len(beadIDs))
+	results := make([]batchResult, 0, len(beadIDs))
+	activeCount := 0 // Track active spawns for --max-concurrent throttling
 
-	// Spawn a polecat for each bead and sling it
-	for i, beadID := range beadIDs {
-		fmt.Printf("\n[%d/%d] Slinging %s...\n", i+1, len(beadIDs), beadID)
-
-		// Check bead status
-		info, err := getBeadInfo(beadID)
-		if err != nil {
-			results = append(results, slingResult{beadID: beadID, success: false, errMsg: err.Error()})
-			fmt.Printf("  %s Could not get bead info: %v\n", style.Dim.Render("✗"), err)
-			continue
-		}
-
-		if info.Status == "pinned" && !slingForce {
-			results = append(results, slingResult{beadID: beadID, success: false, errMsg: "already pinned"})
-			fmt.Printf("  %s Already pinned (use --force to re-sling)\n", style.Dim.Render("✗"))
-			continue
-		}
-
-		// Spawn a fresh polecat
-		spawnOpts := SlingSpawnOptions{
-			Force:    slingForce,
-			Account:  slingAccount,
-			Create:   slingCreate,
-			HookBead: beadID, // Set atomically at spawn time
-			Agent:    slingAgent,
-		}
-		spawnInfo, err := SpawnPolecatForSling(rigName, spawnOpts)
-		if err != nil {
-			results = append(results, slingResult{beadID: beadID, success: false, errMsg: err.Error()})
-			fmt.Printf("  %s Failed to spawn polecat: %v\n", style.Dim.Render("✗"), err)
-			continue
-		}
-
-		targetAgent := spawnInfo.AgentID()
-		hookWorkDir := spawnInfo.ClonePath
-
-		// Auto-convoy: check if issue is already tracked
-		if !slingNoConvoy {
-			existingConvoy := isTrackedByConvoy(beadID)
-			if existingConvoy == "" {
-				convoyID, err := createAutoConvoy(beadID, info.Title)
-				if err != nil {
-					fmt.Printf("  %s Could not create auto-convoy: %v\n", style.Dim.Render("Warning:"), err)
-				} else {
-					fmt.Printf("  %s Created convoy 🚚 %s\n", style.Bold.Render("→"), convoyID)
-				}
-			} else {
-				fmt.Printf("  %s Already tracked by convoy %s\n", style.Dim.Render("○"), existingConvoy)
-			}
-		}
-
-		// Issue #288: Apply mol-polecat-work via formula-on-bead pattern
-		// Cook once (lazy), then instantiate for each bead
-		if !formulaCooked {
-			workDir := beads.ResolveHookDir(townRoot, beadID, hookWorkDir)
-			if err := CookFormula(formulaName, workDir); err != nil {
-				fmt.Printf("  %s Could not cook formula %s: %v\n", style.Dim.Render("Warning:"), formulaName, err)
-				// Fall back to raw hook if formula cook fails
-			} else {
-				formulaCooked = true
-			}
-		}
-
-		beadToHook := beadID
-		attachedMoleculeID := ""
-		if formulaCooked {
-			result, err := InstantiateFormulaOnBead(formulaName, beadID, info.Title, hookWorkDir, townRoot, true, slingVars)
-			if err != nil {
-				fmt.Printf("  %s Could not apply formula: %v (hooking raw bead)\n", style.Dim.Render("Warning:"), err)
-			} else {
-				fmt.Printf("  %s Formula %s applied\n", style.Bold.Render("✓"), formulaName)
-				beadToHook = result.BeadToHook
-				attachedMoleculeID = result.WispRootID
-			}
-		}
-
-		// Hook the bead (or wisp compound if formula was applied)
-		hookCmd := exec.Command("bd", "--no-daemon", "update", beadToHook, "--status=hooked", "--assignee="+targetAgent)
-		hookCmd.Dir = beads.ResolveHookDir(townRoot, beadToHook, hookWorkDir)
-		hookCmd.Stderr = os.Stderr
-		if err := hookCmd.Run(); err != nil {
-			results = append(results, slingResult{beadID: beadID, polecat: spawnInfo.PolecatName, success: false, errMsg: "hook failed"})
-			fmt.Printf("  %s Failed to hook bead: %v\n", style.Dim.Render("✗"), err)
-			continue
-		}
-
-		fmt.Printf("  %s Work attached to %s\n", style.Bold.Render("✓"), spawnInfo.PolecatName)
-
-		// Log sling event
-		actor := detectActor()
-		_ = events.LogFeed(events.TypeSling, actor, events.SlingPayload(beadToHook, targetAgent))
-
-		// Update agent bead state
-		updateAgentHookBead(targetAgent, beadToHook, hookWorkDir, townBeadsDir)
-
-		// Store attached molecule in the hooked bead
-		if attachedMoleculeID != "" {
-			if err := storeAttachedMoleculeInBead(beadToHook, attachedMoleculeID); err != nil {
-				fmt.Printf("  %s Could not store attached_molecule: %v\n", style.Dim.Render("Warning:"), err)
-			}
-		}
-
-		// Store args if provided
-		if slingArgs != "" {
-			if err := storeArgsInBead(beadID, slingArgs); err != nil {
-				fmt.Printf("  %s Could not store args: %v\n", style.Dim.Render("Warning:"), err)
-			}
-		}
-
-		// Nudge the polecat
-		if spawnInfo.Pane != "" {
-			if err := injectStartPrompt(spawnInfo.Pane, beadID, slingSubject, slingArgs); err != nil {
-				fmt.Printf("  %s Could not nudge (agent will discover via gt prime)\n", style.Dim.Render("○"))
-			} else {
-				fmt.Printf("  %s Start prompt sent\n", style.Bold.Render("▶"))
-			}
-		}
-
-		results = append(results, slingResult{beadID: beadID, polecat: spawnInfo.PolecatName, success: true})
+	var slingMode string
+	if slingRalph {
+		slingMode = "ralph"
 	}
 
-	// Wake witness and refinery once at the end (G11: skip if --no-boot)
+	// Dispatch each bead via executeSling
+	for i, beadID := range beadIDs {
+		// Spawn-rate throttle: when --max-concurrent is set, pause between batches
+		// of N spawns. This does NOT limit total concurrent polecats — all spawned
+		// polecats remain running. It only slows down how fast they are created.
+		if slingMaxConcurrent > 0 && activeCount >= slingMaxConcurrent {
+			fmt.Printf("\n%s Spawn batch of %d complete, pausing before next batch...\n",
+				style.Warning.Render("⏳"), slingMaxConcurrent)
+			// Wait for sessions to settle before spawning more
+			for wait := 0; wait < 30; wait++ {
+				time.Sleep(2 * time.Second)
+				if wait >= 2 {
+					break
+				}
+			}
+			// Reset counter after cooldown — polecats become self-sufficient
+			// quickly, so we use time-based batching rather than precise counting
+			activeCount = 0
+		}
+
+		fmt.Printf("\n[%d/%d] Slinging %s...\n", i+1, len(beadIDs), beadID)
+
+		params := SlingParams{
+			BeadID:           beadID,
+			FormulaName:      formulaName,
+			RigName:          rigName,
+			Args:             slingArgs,
+			Vars:             slingVars,
+			Merge:            slingMerge,
+			BaseBranch:       slingBaseBranch,
+			Account:          slingAccount,
+			Agent:            slingAgent,
+			NoConvoy:         slingNoConvoy,
+			Owned:            slingOwned,
+			NoMerge:          slingNoMerge,
+			ReviewOnly:       slingReviewOnly,
+			Force:            slingForce,
+			HookRawBead:      slingHookRawBead,
+			NoBoot:           slingNoBoot,
+			Mode:             slingMode,
+			SkipCook:         formulaCooked,
+			FormulaFailFatal: false, // Batch: warn + hook raw on formula failure
+			CallerContext:    "batch-sling",
+			TownRoot:         townRoot,
+			BeadsDir:         townBeadsDir,
+		}
+
+		result, err := executeSling(params)
+		if err != nil {
+			errMsg := ""
+			if result != nil {
+				errMsg = result.ErrMsg
+			}
+			if errMsg == "" {
+				errMsg = err.Error()
+			}
+			polecatName := ""
+			if result != nil {
+				polecatName = result.PolecatName
+			}
+			results = append(results, batchResult{beadID: beadID, polecat: polecatName, success: false, errMsg: errMsg})
+			fmt.Printf("  %s %s\n", style.Dim.Render("✗"), errMsg)
+			continue
+		}
+
+		activeCount++
+		results = append(results, batchResult{beadID: beadID, polecat: result.PolecatName, success: true})
+
+		// Delay between spawns to prevent Dolt lock contention — sequential
+		// spawns without delay cause database lock timeouts when multiple bd
+		// operations (agent bead creation, hook setting) overlap.
+		if i < len(beadIDs)-1 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+
 	if !slingNoBoot {
 		wakeRigAgents(rigName)
 	}
@@ -189,6 +220,161 @@ func runBatchSling(beadIDs []string, rigName string, townBeadsDir string) error 
 			}
 		}
 	}
+	if successCount == 0 && len(beadIDs) > 0 {
+		return fmt.Errorf("batch sling failed: 0/%d succeeded", len(beadIDs))
+	}
 
 	return nil
+}
+
+// cleanupSpawnedPolecat removes a polecat that was spawned but whose session/hook failed,
+// preventing orphaned polecats from accumulating. Cleans up worktree, agent bead, git branch,
+// and optionally the associated auto-convoy.
+func cleanupSpawnedPolecat(spawnInfo *SpawnedPolecatInfo, rigName, convoyID string) {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return
+	}
+	rigsConfigPath := filepath.Join(townRoot, "mayor", "rigs.json")
+	rigsConfig, err := config.LoadRigsConfig(rigsConfigPath)
+	if err != nil {
+		return
+	}
+	g := git.NewGit(townRoot)
+	rigMgr := rig.NewManager(townRoot, rigsConfig, g)
+	r, err := rigMgr.GetRig(rigName)
+	if err != nil {
+		return
+	}
+	polecatGit := git.NewGit(r.Path)
+	t := tmux.NewTmux()
+	polecatMgr := polecat.NewManager(r, polecatGit, t)
+	if err := polecatMgr.Remove(spawnInfo.PolecatName, true); err != nil {
+		fmt.Printf("  %s Could not clean up orphaned polecat %s: %v\n",
+			style.Dim.Render("Warning:"), spawnInfo.PolecatName, err)
+	} else {
+		fmt.Printf("  %s Cleaned up orphaned polecat %s\n",
+			style.Dim.Render("○"), spawnInfo.PolecatName)
+	}
+
+	// Delete the git branch if we know it (following nukePolecatFull pattern)
+	if spawnInfo.Branch != "" {
+		repoGit := getRepoGitForRig(r.Path)
+		deletePolecatBranch(spawnInfo.Branch, repoGit, false)
+	}
+
+	// Close the auto-convoy if one was created
+	if convoyID != "" {
+		closeConvoy(convoyID, "Sling rollback - hook failed")
+	}
+}
+
+// allBeadIDs returns true if every arg looks like a bead ID (syntactic check).
+func allBeadIDs(args []string) bool {
+	for _, arg := range args {
+		if !looksLikeBeadID(arg) {
+			return false
+		}
+	}
+	return len(args) > 0
+}
+
+// resolveRigFromBeadIDs resolves the target rig from bead prefixes.
+// All beads must resolve to the same rig. Returns an error with suggested
+// actions if any prefix cannot be resolved or if beads span multiple rigs.
+func resolveRigFromBeadIDs(beadIDs []string, townRoot string) (string, error) {
+	var resolvedRig string
+	mismatches := []string{} // "bead-id -> rig" for error reporting
+
+	for _, beadID := range beadIDs {
+		prefix := beads.ExtractPrefix(beadID)
+		if prefix == "" {
+			return "", fmt.Errorf("cannot resolve rig for %s: no valid prefix\n\n"+
+				"  Options:\n"+
+				"    1. Specify the rig explicitly:\n"+
+				"         gt sling %s <rig>\n"+
+				"    2. Check the bead ID is correct:\n"+
+				"         bd show %s\n",
+				beadID, strings.Join(beadIDs, " "), beadID)
+		}
+
+		rigName := beads.GetRigNameForPrefix(townRoot, prefix)
+		if rigName == "" {
+			return "", fmt.Errorf("cannot resolve rig for %s: prefix %q is not mapped to any rig\n\n"+
+				"  The prefix may belong to a town-level bead or the routes are not configured.\n\n"+
+				"  Options:\n"+
+				"    1. Specify the rig explicitly:\n"+
+				"         gt sling %s <rig>\n"+
+				"    2. Check the bead's route mapping:\n"+
+				"         cat .beads/routes.jsonl | grep %s\n"+
+				"    3. Create the bead from the target rig directory instead:\n"+
+				"         cd <rig> && bd create --title=...\n",
+				beadID, prefix, strings.Join(beadIDs, " "), prefix)
+		}
+
+		if resolvedRig == "" {
+			resolvedRig = rigName
+		}
+		mismatches = append(mismatches, fmt.Sprintf("    %s (prefix %s) -> %s", beadID, prefix, rigName))
+
+		if rigName != resolvedRig {
+			return "", fmt.Errorf("beads resolve to different rigs:\n\n%s\n\n"+
+				"  All beads in a batch sling must target the same rig.\n\n"+
+				"  Options:\n"+
+				"    1. Sling each rig's beads separately:\n"+
+				"         gt sling <bead1> <bead2> ...   (beads for %s)\n"+
+				"         gt sling <bead3> <bead4> ...   (beads for %s)\n"+
+				"    2. Specify the target rig explicitly:\n"+
+				"         gt sling %s <rig>\n",
+				strings.Join(mismatches, "\n"),
+				resolvedRig, rigName,
+				strings.Join(beadIDs, " "))
+		}
+	}
+
+	if resolvedRig == "" {
+		return "", fmt.Errorf("could not resolve rig from bead prefixes")
+	}
+
+	return resolvedRig, nil
+}
+
+// getRepoGitForRig creates a Git client for the rig's repository.
+// It tries the bare repo first, then falls back to the mayor/rig directory.
+func getRepoGitForRig(rigPath string) *git.Git {
+	bareRepoPath := filepath.Join(rigPath, ".repo.git")
+	if info, statErr := os.Stat(bareRepoPath); statErr == nil && info.IsDir() {
+		return git.NewGitWithDir(bareRepoPath, "")
+	}
+	return git.NewGit(filepath.Join(rigPath, "mayor", "rig"))
+}
+
+// deletePolecatBranch deletes a local git branch for a polecat.
+// Remote branch is never deleted during nuke — the refinery owns remote
+// branch cleanup after successful merge (gt mq post-merge). (gt-v5ku)
+func deletePolecatBranch(branchName string, repoGit *git.Git, hasPendingMR bool) {
+	_ = hasPendingMR // preserved for API compat, no longer consulted
+	if err := repoGit.DeleteBranch(branchName, true); err != nil {
+		fmt.Printf("  %s branch delete: %v\n", style.Dim.Render("○"), err)
+	} else {
+		fmt.Printf("  %s deleted local branch %s\n", style.Success.Render("✓"), branchName)
+	}
+	fmt.Printf("  %s remote branch preserved for refinery merge\n", style.Dim.Render("○"))
+}
+
+// closeConvoy closes a convoy with the given reason.
+// It is a best-effort operation that logs warnings on failure.
+func closeConvoy(convoyID, reason string) {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		fmt.Printf("  %s Could not find workspace to close convoy %s: %v\n", style.Dim.Render("Warning:"), convoyID, err)
+		return
+	}
+	townBeads := filepath.Join(townRoot, ".beads")
+	closeArgs := []string{"close", convoyID, "-r", reason}
+	if err := BdCmd(closeArgs...).Dir(townBeads).WithAutoCommit().Run(); err != nil {
+		fmt.Printf("  %s Could not close convoy %s: %v\n", style.Dim.Render("Warning:"), convoyID, err)
+	} else {
+		fmt.Printf("  %s Closed convoy %s\n", style.Dim.Render("○"), convoyID)
+	}
 }

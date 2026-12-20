@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/gastown/internal/constants"
 )
 
 // TestExtractTemplateVariables verifies we can find all {{variable}} patterns.
@@ -172,7 +174,7 @@ required = true
 // aren't defined in [vars], causing wisp creation to fail.
 func TestMolConvoyFeedFormula_VariableValidation(t *testing.T) {
 	// Find the formula file
-	formulaPath := filepath.Join("formulas", "mol-convoy-feed.formula.toml")
+	formulaPath := filepath.Join("formulas", constants.MolConvoyFeed+".formula.toml")
 	data, err := os.ReadFile(formulaPath)
 	if err != nil {
 		t.Skipf("Formula file not found: %v", err)
@@ -226,5 +228,37 @@ func TestAllEmbeddedFormulas_VariableValidation(t *testing.T) {
 
 	if len(failures) > 0 {
 		t.Errorf("Formulas with undefined template variables:\n%s", strings.Join(failures, "\n"))
+	}
+}
+
+func TestDogFormulasDoNotForceDoltPort(t *testing.T) {
+	formulasDir := "formulas"
+	entries, err := os.ReadDir(formulasDir)
+	if err != nil {
+		t.Skipf("Formulas directory not found: %v", err)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "mol-dog-") || !strings.HasSuffix(name, ".formula.toml") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(formulasDir, name))
+		if err != nil {
+			t.Errorf("Failed to read %s: %v", name, err)
+			continue
+		}
+		content := string(data)
+		for _, forbidden := range []string{
+			"--port={{port}}",
+			"--port={{dolt_port}}",
+			"default = \"3307\"",
+			"default 3307",
+			"[vars.dolt_port]",
+		} {
+			if strings.Contains(content, forbidden) {
+				t.Errorf("%s forces Dolt port via %q", name, forbidden)
+			}
+		}
 	}
 }

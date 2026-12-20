@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -660,6 +661,122 @@ func TestUpdateFormulas_UpdatesUntracked(t *testing.T) {
 	}
 }
 
+// TestProvisionFormulas_StatError tests that ProvisionFormulas returns an error
+// when os.Stat fails with something other than IsNotExist (e.g. permission denied).
+func TestProvisionFormulas_StatError(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Get at least one embedded formula name
+	embedded, err := getEmbeddedFormulas()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targetFormula string
+	for name := range embedded {
+		targetFormula = name
+		break
+	}
+
+	// Create formulas directory
+	formulasDir := filepath.Join(tmpDir, ".beads", "formulas")
+	if err := os.MkdirAll(formulasDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create the formula file as a directory — os.Stat succeeds but it's a dir,
+	// so we need a different approach. Instead, make the parent dir unreadable
+	// for the specific file by creating a subdirectory with no permissions
+	// that blocks stat. Actually, the simplest way: create a file, then remove
+	// read+execute permission from the parent directory so Stat fails with EACCES.
+	//
+	// We'll use a symlink pointing to a nonexistent target through an unreadable dir.
+	// Simpler: just write the formula, then chmod the formulasDir to 0000 before
+	// the Stat call. But ProvisionFormulas does MkdirAll first...
+	//
+	// Best approach: pre-create a broken symlink at the formula path.
+	// os.Stat on a broken symlink returns an error that is NOT os.IsNotExist.
+	destPath := filepath.Join(formulasDir, targetFormula)
+	brokenTarget := filepath.Join(tmpDir, "nonexistent-dir", "nonexistent-file")
+	if err := os.Symlink(brokenTarget, destPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// ProvisionFormulas should return an error about the stat failure
+	_, err = ProvisionFormulas(tmpDir)
+	if err == nil {
+		t.Fatal("ProvisionFormulas should return error for broken symlink stat failure")
+	}
+	if !os.IsNotExist(err) {
+		// The error wraps the underlying stat error — verify it mentions the formula
+		if got := err.Error(); got == "" {
+			t.Error("error message should not be empty")
+		}
+	}
+}
+
+// TestCheckFormulaHealth_ErrorCounter tests that CheckFormulaHealth increments
+// the Error counter for files that can't be read (e.g. permission denied).
+func TestCheckFormulaHealth_ErrorCounter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Chmod(path, 0000) does not prevent reading on Windows")
+	}
+	tmpDir := t.TempDir()
+
+	// Provision fresh
+	_, err := ProvisionFormulas(tmpDir)
+	if err != nil {
+		t.Fatalf("ProvisionFormulas() error: %v", err)
+	}
+
+	// Make one formula file unreadable
+	formulasDir := filepath.Join(tmpDir, ".beads", "formulas")
+	installed, err := loadInstalledRecord(formulasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var targetFormula string
+	for name := range installed.Formulas {
+		targetFormula = name
+		break
+	}
+	if targetFormula == "" {
+		t.Skip("no formulas installed")
+	}
+
+	formulaPath := filepath.Join(formulasDir, targetFormula)
+	if err := os.Chmod(formulaPath, 0000); err != nil {
+		t.Fatal(err)
+	}
+	// Restore permissions on cleanup so t.TempDir() can remove it
+	t.Cleanup(func() { os.Chmod(formulaPath, 0644) })
+
+	// Check health
+	report, err := CheckFormulaHealth(tmpDir)
+	if err != nil {
+		t.Fatalf("CheckFormulaHealth() error: %v", err)
+	}
+
+	if report.Error != 1 {
+		t.Errorf("Error = %d, want 1", report.Error)
+	}
+
+	// Verify the specific formula has "error" status
+	found := false
+	for _, f := range report.Formulas {
+		if f.Name == targetFormula {
+			if f.Status != "error" {
+				t.Errorf("formula %s status = %q, want %q", targetFormula, f.Status, "error")
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("formula %s not found in report", targetFormula)
+	}
+}
+
 // TestCheckFormulaHealth_MixedScenarios tests a mix of OK, untracked, and modified.
 func TestCheckFormulaHealth_MixedScenarios(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -744,5 +861,124 @@ func TestCheckFormulaHealth_MixedScenarios(t *testing.T) {
 	}
 	if statusMap[modifiedFormula] != "modified" {
 		t.Errorf("formula %s status = %q, want %q", modifiedFormula, statusMap[modifiedFormula], "modified")
+	}
+}
+
+// TestResolveFormulaContent verifies resolution order: rig > town > embedded.
+func TestResolveFormulaContent(t *testing.T) {
+	t.Run("returns embedded formula when no disk overrides exist", func(t *testing.T) {
+		content, err := ResolveFormulaContent("mol-polecat-work", "", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(content) == 0 {
+			t.Error("expected non-empty content")
+		}
+	})
+
+	t.Run("town-level formula shadows embedded", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		formulasDir := filepath.Join(tmpDir, ".beads", "formulas")
+		if err := os.MkdirAll(formulasDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		townContent := []byte("formula = \"mol-polecat-work\"\nversion = 99\n")
+		if err := os.WriteFile(filepath.Join(formulasDir, "mol-polecat-work.formula.toml"), townContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		content, err := ResolveFormulaContent("mol-polecat-work", tmpDir, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(content) != string(townContent) {
+			t.Error("expected town-level content to shadow embedded")
+		}
+	})
+
+	t.Run("rig-level formula shadows town and embedded", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Write town-level formula
+		townFormulasDir := filepath.Join(tmpDir, ".beads", "formulas")
+		if err := os.MkdirAll(townFormulasDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		townContent := []byte("formula = \"mol-polecat-work\"\nversion = 99\n")
+		if err := os.WriteFile(filepath.Join(townFormulasDir, "mol-polecat-work.formula.toml"), townContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write rig-level formula (takes priority)
+		rigFormulasDir := filepath.Join(tmpDir, "myrig", ".beads", "formulas")
+		if err := os.MkdirAll(rigFormulasDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		rigContent := []byte("formula = \"mol-polecat-work\"\nversion = 100\n")
+		if err := os.WriteFile(filepath.Join(rigFormulasDir, "mol-polecat-work.formula.toml"), rigContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		content, err := ResolveFormulaContent("mol-polecat-work", tmpDir, "myrig")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(content) != string(rigContent) {
+			t.Error("expected rig-level content to shadow town and embedded")
+		}
+	})
+
+	t.Run("falls back to town when rig has no override", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		townFormulasDir := filepath.Join(tmpDir, ".beads", "formulas")
+		if err := os.MkdirAll(townFormulasDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		townContent := []byte("formula = \"mol-custom-test\"\nversion = 1\n")
+		if err := os.WriteFile(filepath.Join(townFormulasDir, "mol-custom-test.formula.toml"), townContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		content, err := ResolveFormulaContent("mol-custom-test", tmpDir, "myrig")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(content) != string(townContent) {
+			t.Error("expected town-level content when rig has no override")
+		}
+	})
+
+	t.Run("returns error when not found anywhere", func(t *testing.T) {
+		_, err := ResolveFormulaContent("mol-does-not-exist", "", "")
+		if err == nil {
+			t.Error("expected error for non-existent formula")
+		}
+	})
+}
+
+// TestGetEmbeddedFormulaContent verifies extraction of individual embedded formulas.
+func TestGetEmbeddedFormulaContent(t *testing.T) {
+	// Known embedded formula should succeed
+	content, err := GetEmbeddedFormulaContent("mol-polecat-work")
+	if err != nil {
+		t.Fatalf("GetEmbeddedFormulaContent(mol-polecat-work) error: %v", err)
+	}
+	if len(content) == 0 {
+		t.Error("expected non-empty content")
+	}
+
+	// With suffix should also work
+	content2, err := GetEmbeddedFormulaContent("mol-polecat-work.formula.toml")
+	if err != nil {
+		t.Fatalf("GetEmbeddedFormulaContent with suffix error: %v", err)
+	}
+	if string(content) != string(content2) {
+		t.Error("content should be identical with or without suffix")
+	}
+
+	// Non-existent formula should fail
+	_, err = GetEmbeddedFormulaContent("nonexistent-formula")
+	if err == nil {
+		t.Error("expected error for non-existent formula")
 	}
 }

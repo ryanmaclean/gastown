@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,17 @@ func TestConvoyTemplate_RendersConvoyList(t *testing.T) {
 	// only the convoy IDs. Titles are shown in expanded view.
 }
 
+func TestDashboardScript_SlingUsesLongRunTimeout(t *testing.T) {
+	js, err := os.ReadFile("static/dashboard.js")
+	if err != nil {
+		t.Fatalf("ReadFile(static/dashboard.js) error = %v", err)
+	}
+
+	if !strings.Contains(string(js), `JSON.stringify({ command: cmd, confirmed: true, timeout: 120 })`) {
+		t.Error("Sling action should request a long /api/run timeout")
+	}
+}
+
 func TestConvoyTemplate_LastActivityColors(t *testing.T) {
 	tmpl, err := LoadTemplates()
 	if err != nil {
@@ -70,8 +82,8 @@ func TestConvoyTemplate_LastActivityColors(t *testing.T) {
 		wantClass string
 	}{
 		{"green for 1 minute", 1 * time.Minute, "activity-green"},
-		{"yellow for 3 minutes", 3 * time.Minute, "activity-yellow"},
-		{"red for 10 minutes", 10 * time.Minute, "activity-red"},
+		{"yellow for 6 minutes", 6 * time.Minute, "activity-yellow"},
+		{"red for 11 minutes", 11 * time.Minute, "activity-red"},
 	}
 
 	for _, tt := range tests {
@@ -132,8 +144,11 @@ func TestConvoyTemplate_HtmxAutoRefresh(t *testing.T) {
 	if !strings.Contains(output, "hx-trigger") {
 		t.Error("Template should contain hx-trigger for auto-refresh")
 	}
-	if !strings.Contains(output, "every 10s") {
-		t.Error("Template should refresh every 10 seconds")
+	if !strings.Contains(output, "sse:dashboard-update") {
+		t.Error("Template should contain SSE dashboard-update trigger")
+	}
+	if !strings.Contains(output, "every 30s") {
+		t.Error("Template should contain polling fallback trigger")
 	}
 }
 

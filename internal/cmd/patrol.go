@@ -28,8 +28,8 @@ var patrolCmd = &cobra.Command{
 	Short:   "Patrol digest management",
 	Long: `Manage patrol cycle digests.
 
-Patrol cycles (Deacon, Witness, Refinery) create ephemeral per-cycle digests
-to avoid JSONL pollution. This command aggregates them into daily summaries.
+Patrol cycles (Deacon, Witness, Refinery) create ephemeral per-cycle digests.
+This command aggregates them into permanent daily summaries.
 
 Examples:
   gt patrol digest --yesterday  # Aggregate yesterday's patrol digests
@@ -45,8 +45,8 @@ This command is intended to be run by Deacon patrol (daily) or manually.
 It queries patrol digests for a target date, creates a single aggregate
 "Patrol Report YYYY-MM-DD" bead, then deletes the source digests.
 
-The resulting digest bead is permanent (exported to JSONL, synced via git)
-and provides an audit trail without per-cycle pollution.
+The resulting digest bead is permanent (synced via git) and provides
+an audit trail without per-cycle ephemeral pollution.
 
 Examples:
   gt patrol digest --yesterday   # Digest yesterday's patrols (for daily patrol)
@@ -57,6 +57,8 @@ Examples:
 
 func init() {
 	patrolCmd.AddCommand(patrolDigestCmd)
+	patrolCmd.AddCommand(patrolNewCmd)
+	patrolCmd.AddCommand(patrolReportCmd)
 	rootCmd.AddCommand(patrolCmd)
 
 	// Patrol digest flags
@@ -96,7 +98,9 @@ func runPatrolDigest(cmd *cobra.Command, args []string) error {
 		}
 		targetDate = parsed
 	} else if patrolDigestYesterday {
-		targetDate = time.Now().AddDate(0, 0, -1)
+		// Use UTC: Dolt stores timestamps in UTC, so date comparisons
+		// must use UTC dates to avoid evening PDT mismatches (gt-ty4).
+		targetDate = time.Now().UTC().AddDate(0, 0, -1)
 	} else {
 		return fmt.Errorf("specify --yesterday or --date YYYY-MM-DD")
 	}
@@ -210,7 +214,8 @@ func queryPatrolDigests(targetDate time.Time) ([]PatrolCycleEntry, error) {
 		return nil, fmt.Errorf("parsing issue list: %w", err)
 	}
 
-	targetDay := targetDate.Format("2006-01-02")
+	// Compare dates in UTC: Dolt stores timestamps in UTC (gt-ty4).
+	targetDay := targetDate.UTC().Format("2006-01-02")
 	var patrolDigests []PatrolCycleEntry
 
 	for _, issue := range issues {
@@ -224,8 +229,8 @@ func queryPatrolDigests(targetDate time.Time) ([]PatrolCycleEntry, error) {
 			continue
 		}
 
-		// Check if created on target date
-		if issue.CreatedAt.Format("2006-01-02") != targetDay {
+		// Check if created on target date (both in UTC)
+		if issue.CreatedAt.UTC().Format("2006-01-02") != targetDay {
 			continue
 		}
 

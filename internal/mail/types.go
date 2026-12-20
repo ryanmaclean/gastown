@@ -29,10 +29,12 @@ const (
 // MessageType indicates the purpose of a message.
 type MessageType string
 
-
 const (
 	// TypeTask indicates a message requiring action from the recipient.
 	TypeTask MessageType = "task"
+
+	// TypeEscalation indicates a structured escalation copy persisted in mail.
+	TypeEscalation MessageType = "escalation"
 
 	// TypeScavenge indicates optional first-come-first-served work.
 	TypeScavenge MessageType = "scavenge"
@@ -84,7 +86,7 @@ type Message struct {
 	// Priority is the message priority.
 	Priority Priority `json:"priority"`
 
-	// Type indicates the message type (task, scavenge, notification, reply).
+	// Type indicates the message type (task, escalation, scavenge, notification, reply).
 	Type MessageType `json:"type"`
 
 	// Delivery specifies how the message is delivered (queue or interrupt).
@@ -100,7 +102,7 @@ type Message struct {
 	// Pinned marks the message as pinned (won't be auto-archived).
 	Pinned bool `json:"pinned,omitempty"`
 
-	// Wisp marks this as a transient message (stored in same DB but filtered from JSONL export).
+	// Wisp marks this as a transient message (stored in same DB but not synced to git).
 	// Wisp messages auto-cleanup on patrol squash.
 	Wisp bool `json:"wisp,omitempty"`
 
@@ -123,12 +125,24 @@ type Message struct {
 	// ClaimedAt is when the queue message was claimed.
 	// Only set for queue messages after claiming.
 	ClaimedAt *time.Time `json:"claimed_at,omitempty"`
+
+	// DeliveryState tracks two-phase mailbox delivery state: pending or acked.
+	DeliveryState string `json:"delivery_state,omitempty"`
+	// DeliveryAckedBy is the recipient identity that acknowledged receipt.
+	DeliveryAckedBy string `json:"delivery_acked_by,omitempty"`
+	// DeliveryAckedAt is when receipt was acknowledged.
+	DeliveryAckedAt *time.Time `json:"delivery_acked_at,omitempty"`
+
+	// SuppressNotify tells the router to skip all recipient notification
+	// (no nudge, no banner). Set by the CLI when --no-notify is passed.
+	// In-memory only — not serialized.
+	SuppressNotify bool `json:"-"`
 }
 
 // NewMessage creates a new message with a generated ID and thread ID.
 func NewMessage(from, to, subject, body string) *Message {
 	return &Message{
-		ID:        generateID(),
+		ID:        GenerateID(),
 		From:      from,
 		To:        to,
 		Subject:   subject,
@@ -144,7 +158,7 @@ func NewMessage(from, to, subject, body string) *Message {
 // NewReplyMessage creates a reply message that inherits the thread from the original.
 func NewReplyMessage(from, to, subject, body string, original *Message) *Message {
 	return &Message{
-		ID:        generateID(),
+		ID:        GenerateID(),
 		From:      from,
 		To:        to,
 		Subject:   subject,
@@ -162,7 +176,7 @@ func NewReplyMessage(from, to, subject, body string, original *Message) *Message
 // Queue messages have no direct recipient - they are claimed by eligible agents.
 func NewQueueMessage(from, queue, subject, body string) *Message {
 	return &Message{
-		ID:        generateID(),
+		ID:        GenerateID(),
 		From:      from,
 		Queue:     queue,
 		Subject:   subject,
@@ -179,7 +193,7 @@ func NewQueueMessage(from, queue, subject, body string) *Message {
 // Channel messages are visible to all readers of the channel.
 func NewChannelMessage(from, channel, subject, body string) *Message {
 	return &Message{
-		ID:        generateID(),
+		ID:        GenerateID(),
 		From:      from,
 		Channel:   channel,
 		Subject:   subject,
@@ -212,9 +226,21 @@ func (m *Message) IsClaimed() bool {
 	return m.ClaimedBy != ""
 }
 
-// Validate checks that the message has a valid routing configuration.
-// Returns an error if to, queue, and channel are not mutually exclusive.
+// Validate checks that the message has valid required fields and routing configuration.
+// Returns an error if required fields are missing or routing targets are not mutually exclusive.
 func (m *Message) Validate() error {
+	// Required fields
+	if m.ID == "" {
+		return fmt.Errorf("message must have an ID")
+	}
+	if m.From == "" {
+		return fmt.Errorf("message must have a From address")
+	}
+	if m.Subject == "" {
+		return fmt.Errorf("message must have a Subject")
+	}
+
+	// Routing: exactly one of To, Queue, or Channel
 	count := 0
 	if m.To != "" {
 		count++
@@ -244,9 +270,11 @@ func (m *Message) Validate() error {
 	return nil
 }
 
-// generateID creates a random message ID.
+// GenerateID creates a random message ID for in-memory tracking (notifications, logging).
 // Falls back to time-based ID if crypto/rand fails (extremely rare).
-func generateID() string {
+// NOTE: This ID is NOT passed to bd create — bd auto-generates IDs with the correct
+// database prefix. This is only used for msg.ID in the Message struct.
+func GenerateID() string {
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		// Fallback to time-based ID instead of panicking
@@ -278,7 +306,7 @@ type BeadsMessage struct {
 	CreatedAt   time.Time `json:"created_at"`
 	Labels      []string  `json:"labels"` // Metadata labels (from:X, thread:X, reply-to:X, msg-type:X, cc:X, queue:X, channel:X, claimed-by:X, claimed-at:X)
 	Pinned      bool      `json:"pinned,omitempty"`
-	Wisp        bool      `json:"wisp,omitempty"` // Ephemeral message (filtered from JSONL export)
+	Wisp        bool      `json:"wisp,omitempty"` // Ephemeral message (not synced to git)
 
 	// Cached parsed values (populated by ParseLabels)
 	sender    string
@@ -290,10 +318,28 @@ type BeadsMessage struct {
 	channel   string     // Channel name (for broadcast messages)
 	claimedBy string     // Who claimed the queue message
 	claimedAt *time.Time // When the queue message was claimed
+	// Two-phase delivery metadata
+	deliveryState   string
+	deliveryAckedBy string
+	deliveryAckedAt *time.Time
 }
 
 // ParseLabels extracts metadata from the labels array.
+// Safe to call multiple times - resets parsed state before re-parsing.
 func (bm *BeadsMessage) ParseLabels() {
+	bm.sender = ""
+	bm.threadID = ""
+	bm.replyTo = ""
+	bm.msgType = ""
+	bm.cc = nil
+	bm.queue = ""
+	bm.channel = ""
+	bm.claimedBy = ""
+	bm.claimedAt = nil
+	bm.deliveryState = ""
+	bm.deliveryAckedBy = ""
+	bm.deliveryAckedAt = nil
+
 	for _, label := range bm.Labels {
 		if strings.HasPrefix(label, "from:") {
 			bm.sender = strings.TrimPrefix(label, "from:")
@@ -318,6 +364,8 @@ func (bm *BeadsMessage) ParseLabels() {
 			}
 		}
 	}
+
+	bm.deliveryState, bm.deliveryAckedBy, bm.deliveryAckedAt = ParseDeliveryLabels(bm.Labels)
 }
 
 // GetCC returns the parsed CC recipients.
@@ -356,7 +404,7 @@ func (bm *BeadsMessage) ToMessage() *Message {
 	// Convert message type, default to notification
 	msgType := TypeNotification
 	switch MessageType(bm.msgType) {
-	case TypeTask, TypeScavenge, TypeReply:
+	case TypeTask, TypeEscalation, TypeScavenge, TypeReply:
 		msgType = MessageType(bm.msgType)
 	}
 
@@ -367,23 +415,26 @@ func (bm *BeadsMessage) ToMessage() *Message {
 	}
 
 	return &Message{
-		ID:        bm.ID,
-		From:      identityToAddress(bm.sender),
-		To:        identityToAddress(bm.Assignee),
-		Subject:   bm.Title,
-		Body:      bm.Description,
-		Timestamp: bm.CreatedAt,
-		Read:      bm.Status == "closed" || bm.HasLabel("read"),
-		Priority:  priority,
-		Type:      msgType,
-		ThreadID:  bm.threadID,
-		ReplyTo:   bm.replyTo,
-		Wisp:      bm.Wisp,
-		CC:        ccAddrs,
-		Queue:     bm.queue,
-		Channel:   bm.channel,
-		ClaimedBy: bm.claimedBy,
-		ClaimedAt: bm.claimedAt,
+		ID:              bm.ID,
+		From:            identityToAddress(bm.sender),
+		To:              identityToAddress(bm.Assignee),
+		Subject:         bm.Title,
+		Body:            bm.Description,
+		Timestamp:       bm.CreatedAt,
+		Read:            bm.Status == "closed" || bm.HasLabel("read"),
+		Priority:        priority,
+		Type:            msgType,
+		ThreadID:        bm.threadID,
+		ReplyTo:         bm.replyTo,
+		Wisp:            bm.Wisp,
+		CC:              ccAddrs,
+		Queue:           bm.queue,
+		Channel:         bm.channel,
+		ClaimedBy:       bm.claimedBy,
+		ClaimedAt:       bm.claimedAt,
+		DeliveryState:   bm.deliveryState,
+		DeliveryAckedBy: bm.deliveryAckedBy,
+		DeliveryAckedAt: bm.deliveryAckedAt,
 	}
 }
 
@@ -481,17 +532,63 @@ func PriorityFromInt(p int) Priority {
 // ParseMessageType parses a message type string, returning TypeNotification for invalid values.
 func ParseMessageType(s string) MessageType {
 	switch MessageType(s) {
-	case TypeTask, TypeScavenge, TypeNotification, TypeReply:
+	case TypeTask, TypeEscalation, TypeScavenge, TypeNotification, TypeReply:
 		return MessageType(s)
 	default:
 		return TypeNotification
 	}
 }
 
-// AddressToIdentity converts a GGT address to a beads identity.
+// normalizeAddress handles the common normalization logic shared by
+// AddressToIdentity and identityToAddress.
 //
-// Liberal normalization: accepts multiple address formats and normalizes
-// to canonical form (Postel's Law - be liberal in what you accept).
+// Liberal normalization (Postel's Law - be liberal in what you accept):
+//   - "overseer" → "overseer" (human operator, no trailing slash)
+//   - "mayor" or "mayor/" → "mayor/" (town-level, trailing slash)
+//   - "deacon" or "deacon/" → "deacon/" (town-level, trailing slash)
+//   - "gastown/polecats/Toast" → "gastown/Toast" (crew/polecats normalized)
+//   - "gastown/crew/max" → "gastown/max" (crew/polecats normalized)
+//   - "gastown/Toast" → "gastown/Toast" (already canonical)
+//   - "gastown/refinery" → "gastown/refinery"
+func normalizeAddress(s string) string {
+	// Overseer (human operator) - no trailing slash, distinct from agents
+	if s == "overseer" {
+		return "overseer"
+	}
+
+	// Town-level agents: mayor and deacon keep trailing slash
+	if s == "mayor" || s == "mayor/" {
+		return "mayor/"
+	}
+	if s == "deacon" || s == "deacon/" {
+		return "deacon/"
+	}
+
+	// Resolve rig-scoped town-level roles to their canonical form (gt-te23).
+	// "gastown/mayor" → "mayor/", "gastown/deacon" → "deacon/"
+	// Mayor and deacon are town-level singletons, not rig-level agents.
+	parts := strings.Split(s, "/")
+	if len(parts) == 2 {
+		switch parts[1] {
+		case "mayor":
+			return "mayor/"
+		case "deacon":
+			return "deacon/"
+		}
+	}
+
+	// Normalize crew/, polecat/, and polecats/ to canonical form:
+	// "rig/crew/name" → "rig/name"
+	// "rig/polecat/name" → "rig/name" (legacy singular input)
+	// "rig/polecats/name" → "rig/name"
+	if len(parts) == 3 && (parts[1] == "crew" || parts[1] == "polecat" || parts[1] == "polecats") {
+		return parts[0] + "/" + parts[2]
+	}
+
+	return s
+}
+
+// AddressToIdentity converts a GGT address to a beads identity.
 //
 // Addresses use slash format:
 //   - "overseer" → "overseer" (human operator, no trailing slash)
@@ -505,38 +602,17 @@ func ParseMessageType(s string) MessageType {
 //   - "gastown/refinery" → "gastown/refinery"
 //   - "gastown/" → "gastown" (rig broadcast)
 func AddressToIdentity(address string) string {
-	// Overseer (human operator) - no trailing slash, distinct from agents
-	if address == "overseer" {
-		return "overseer"
-	}
-
-	// Town-level agents: mayor and deacon keep trailing slash
-	if address == "mayor" || address == "mayor/" {
-		return "mayor/"
-	}
-	if address == "deacon" || address == "deacon/" {
-		return "deacon/"
-	}
-
-	// Trim trailing slash for rig-level addresses
+	// Trim trailing slash for rig-level addresses before normalization.
+	// normalizeAddress handles mayor/ and deacon/ correctly even after trimming.
 	if len(address) > 0 && address[len(address)-1] == '/' {
 		address = address[:len(address)-1]
 	}
-
-	// Normalize crew/ and polecats/ to canonical form:
-	// "rig/crew/name" → "rig/name"
-	// "rig/polecats/name" → "rig/name"
-	parts := strings.Split(address, "/")
-	if len(parts) == 3 && (parts[1] == "crew" || parts[1] == "polecats") {
-		return parts[0] + "/" + parts[2]
-	}
-
-	return address
+	return normalizeAddress(address)
 }
 
 // identityToAddress converts a beads identity back to a GGT address.
 //
-// Liberal normalization (Postel's Law):
+// Examples:
 //   - "overseer" → "overseer" (human operator)
 //   - "mayor/" → "mayor/"
 //   - "deacon/" → "deacon/"
@@ -545,24 +621,5 @@ func AddressToIdentity(address string) string {
 //   - "gastown/Toast" → "gastown/Toast" (already canonical)
 //   - "gastown/refinery" → "gastown/refinery"
 func identityToAddress(identity string) string {
-	// Overseer (human operator) - no trailing slash
-	if identity == "overseer" {
-		return "overseer"
-	}
-
-	// Town-level agents ensure trailing slash
-	if identity == "mayor" || identity == "mayor/" {
-		return "mayor/"
-	}
-	if identity == "deacon" || identity == "deacon/" {
-		return "deacon/"
-	}
-
-	// Normalize crew/ and polecats/ to canonical form
-	parts := strings.Split(identity, "/")
-	if len(parts) == 3 && (parts[1] == "crew" || parts[1] == "polecats") {
-		return parts[0] + "/" + parts[2]
-	}
-
-	return identity
+	return normalizeAddress(identity)
 }

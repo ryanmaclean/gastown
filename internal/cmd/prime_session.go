@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/checkpoint"
+	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/events"
 	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -21,32 +24,70 @@ type hookInput struct {
 	SessionID      string `json:"session_id"`
 	TranscriptPath string `json:"transcript_path"`
 	Source         string `json:"source"` // startup, resume, clear, compact
+	HookEventName  string `json:"hook_event_name"`
 }
 
 // readHookSessionID reads session ID from available sources in hook mode.
-// Priority: stdin JSON, GT_SESSION_ID env, CLAUDE_SESSION_ID env, auto-generate.
+//
+// Priority (env vars first so non-Claude runtimes skip the stdin read entirely):
+//  1. GT_SESSION_ID / CLAUDE_SESSION_ID env var  — set by the hook command
+//  2. Stdin JSON (Claude Code format)            — Claude sends {"session_id":…,"source":…}
+//  3. Persisted .runtime/session_id              — written by a prior SessionStart hook
+//  4. Auto-generate UUID
+//
+// Source is resolved from GT_HOOK_SOURCE env, stdin JSON, or empty.
+// Non-Claude runtimes (Gemini CLI, etc.) should set GT_SESSION_ID and
+// GT_HOOK_SOURCE in their hook commands to get full --hook behavior with
+// zero stdin delay. Example:
+//
+//	SessionStart: "export GT_SESSION_ID=$(uuidgen) GT_HOOK_SOURCE=startup && gt prime --hook"
+//	PreCompress:  "export GT_HOOK_SOURCE=compact && gt prime --hook"
 func readHookSessionID() (sessionID, source string) {
-	// 1. Try reading stdin JSON (Claude Code format)
+	primeStructuredSessionStartOutput = false
+	// Source can come from env (any runtime) or stdin JSON (Claude only).
+	// Check env first so it's available even when stdin provides the session ID.
+	source = os.Getenv("GT_HOOK_SOURCE")
+
+	// 1. Environment variables (fast path — skips stdin read entirely)
+	if id := os.Getenv("GT_SESSION_ID"); id != "" {
+		return id, source
+	}
+	if id := os.Getenv("CLAUDE_SESSION_ID"); id != "" {
+		return id, source
+	}
+	// 2. Try reading stdin JSON (Claude Code format).
+	//    Checked before persisted file so a fresh Claude session always wins
+	//    over a potentially stale .runtime/session_id from a previous session.
 	if input := readStdinJSON(); input != nil {
+		primeStructuredSessionStartOutput = input.HookEventName == "SessionStart"
 		if input.SessionID != "" {
-			return input.SessionID, input.Source
+			// Stdin source overrides env source when both are present
+			if input.Source != "" {
+				source = input.Source
+			}
+			return input.SessionID, source
 		}
 	}
 
-	// 2. Environment variables
-	if id := os.Getenv("GT_SESSION_ID"); id != "" {
-		return id, ""
-	}
-	if id := os.Getenv("CLAUDE_SESSION_ID"); id != "" {
-		return id, ""
+	// 3. Persisted session ID from a prior hook invocation (e.g., PreCompress
+	//    reusing the session ID that SessionStart wrote to .runtime/session_id)
+	if id := ReadPersistedSessionID(); id != "" {
+		return id, source
 	}
 
-	// 3. Auto-generate
-	return uuid.New().String(), ""
+	// 4. Auto-generate
+	return uuid.New().String(), source
 }
 
+// stdinReadTimeout is how long readStdinJSON waits for data before giving up.
+// This is a safety net for runtimes that pipe stdin without sending data AND
+// don't set GT_SESSION_ID. Claude Code sends JSON on the first tick, so 500ms
+// is generous. Non-Claude runtimes should set GT_SESSION_ID to skip this entirely.
+const stdinReadTimeout = 500 * time.Millisecond
+
 // readStdinJSON attempts to read and parse JSON from stdin.
-// Returns nil if stdin is empty, not a pipe, or invalid JSON.
+// Returns nil if stdin is empty, not a pipe, invalid JSON, or no data
+// arrives within stdinReadTimeout.
 func readStdinJSON() *hookInput {
 	// Check if stdin has data (non-blocking)
 	stat, err := os.Stdin.Stat()
@@ -60,10 +101,31 @@ func readStdinJSON() *hookInput {
 		return nil
 	}
 
-	// Read first line (JSON should be on one line)
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && line == "" {
+	// Read with timeout: some LLM runtimes pipe stdin without sending data,
+	// which would block ReadString forever. Use a goroutine + timer so we
+	// fall through to env-var / auto-generate paths after stdinReadTimeout.
+	type readResult struct {
+		line string
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		reader := bufio.NewReader(os.Stdin)
+		line, err := reader.ReadString('\n')
+		ch <- readResult{line, err}
+	}()
+
+	var line string
+	select {
+	case r := <-ch:
+		if r.err != nil && r.line == "" {
+			return nil
+		}
+		line = r.line
+	case <-time.After(stdinReadTimeout):
+		// The goroutine above is still blocked on ReadString and will leak.
+		// This is intentional — gt prime is a short-lived CLI command that
+		// exits shortly after, so the goroutine is cleaned up by process exit.
 		return nil
 	}
 
@@ -193,5 +255,161 @@ func outputSessionMetadata(ctx RoleContext) {
 	sessionID := resolveSessionIDForPrime(actor)
 
 	// Output structured metadata line
-	fmt.Printf("[GAS TOWN] role:%s pid:%d session:%s\n", actor, os.Getpid(), sessionID)
+	fmt.Println(formatSessionMetadataLine(actor, sessionID))
+}
+
+// formatSessionMetadataLine keeps the bracketed "[GAS TOWN]" banner for normal
+// human-facing output, but removes the leading brackets during structured
+// SessionStart hooks because Codex will see '[' and try to parse the line as
+// JSON instead of treating it as plain text session metadata.
+func formatSessionMetadataLine(actor, sessionID string) string {
+	if primeStructuredSessionStartOutput {
+		return fmt.Sprintf("GAS TOWN role:%s pid:%d session:%s", actor, os.Getpid(), sessionID)
+	}
+	return fmt.Sprintf("[GAS TOWN] role:%s pid:%d session:%s", actor, os.Getpid(), sessionID)
+}
+
+// --- Session state detection (merged from prime_state.go) ---
+
+// SessionState represents the detected session state for observability.
+type SessionState struct {
+	State         string `json:"state"`                    // normal, post-handoff, crash-recovery, autonomous
+	Role          Role   `json:"role"`                     // detected role
+	PrevSession   string `json:"prev_session,omitempty"`   // for post-handoff
+	CheckpointAge string `json:"checkpoint_age,omitempty"` // for crash-recovery
+	HookedBead    string `json:"hooked_bead,omitempty"`    // for autonomous
+}
+
+// detectSessionState returns the current session state without side effects.
+func detectSessionState(ctx RoleContext) SessionState {
+	state := SessionState{
+		State: "normal",
+		Role:  ctx.Role,
+	}
+
+	// Check for handoff marker (post-handoff state)
+	markerPath := filepath.Join(ctx.WorkDir, constants.DirRuntime, constants.FileHandoffMarker)
+	if data, err := os.ReadFile(markerPath); err == nil {
+		state.State = "post-handoff"
+		state.PrevSession = strings.TrimSpace(string(data))
+		return state
+	}
+
+	// Check for checkpoint (crash-recovery state) - only for polecat/crew
+	if ctx.Role == RolePolecat || ctx.Role == RoleCrew {
+		if cp, err := checkpoint.Read(ctx.WorkDir); err == nil && cp != nil && !cp.IsStale(24*time.Hour) {
+			state.State = "crash-recovery"
+			state.CheckpointAge = cp.Age().Round(time.Minute).String()
+			return state
+		}
+	}
+
+	// Check for hooked work (autonomous state).
+	// Primary: read hook_bead from the agent bead's DB column (same strategy as gt hook).
+	// Fallback: query hooked/in_progress beads by assignee.
+	agentID := getAgentIdentity(ctx)
+	if agentID != "" {
+		// Use rig beads directory, not polecat worktree. Polecats don't have their
+		// own .beads — the rig's beads dir is the authoritative source. (GH#2503)
+		beadsDir := ctx.WorkDir
+		if ctx.Rig != "" && ctx.TownRoot != "" {
+			rigDir := filepath.Join(ctx.TownRoot, ctx.Rig)
+			if _, err := os.Stat(filepath.Join(rigDir, ".beads")); err == nil {
+				beadsDir = rigDir
+			}
+		}
+		b := beads.New(beadsDir)
+		// Primary: agent bead's hook_bead field (authoritative, set by bd slot set during sling)
+		agentBeadID := buildAgentBeadID(agentID, ctx.Role, ctx.TownRoot)
+		if agentBeadID != "" {
+			agentBeadDir := beads.ResolveHookDir(ctx.TownRoot, agentBeadID, ctx.WorkDir)
+			ab := beads.New(agentBeadDir)
+			if agentBead, err := ab.Show(agentBeadID); err == nil && agentBead != nil && agentBead.HookBead != "" {
+				// Resolve and verify the target bead exists with active status
+				// (mirrors molecule_status.go and signal_stop.go patterns)
+				hookBeadDir := beads.ResolveHookDir(ctx.TownRoot, agentBead.HookBead, ctx.WorkDir)
+				hb := beads.New(hookBeadDir)
+				if hookBead, err := hb.Show(agentBead.HookBead); err == nil && hookBead != nil &&
+					(hookBead.Status == beads.StatusHooked || hookBead.Status == "in_progress") {
+					state.State = "autonomous"
+					state.HookedBead = agentBead.HookBead
+					return state
+				}
+			}
+		}
+
+		// Fallback: query active assigned work across durable issues and wisps.
+		hookedBeads, err := listAssignedActiveWork(b, agentID)
+		if err == nil && len(hookedBeads) > 0 {
+			state.State = "autonomous"
+			state.HookedBead = hookedBeads[0].ID
+			return state
+		}
+		// Town-level fallback: rig-level agents may have hooked HQ beads
+		// stored in townRoot/.beads. Matches prime.go and molecule_status.go. (gt-dtq7)
+		if !isTownLevelRole(agentID) && ctx.TownRoot != "" {
+			townB := beads.New(filepath.Join(ctx.TownRoot, ".beads"))
+			if townWork, err := listAssignedActiveWork(townB, agentID); err == nil && len(townWork) > 0 {
+				state.State = "autonomous"
+				state.HookedBead = townWork[0].ID
+				return state
+			}
+		}
+	}
+
+	return state
+}
+
+// checkHandoffMarker checks for a handoff marker file and outputs a warning if found.
+// This prevents the "handoff loop" bug where a new session sees /handoff in context
+// and incorrectly runs it again. The marker tells the new session: "handoff is DONE,
+// the /handoff you see in context was from YOUR PREDECESSOR, not a request for you."
+//
+// The marker format is: "session_id\nreason" (reason is optional, on second line).
+// When present, the reason is stored in primeHandoffReason for compact/resume detection.
+// This enables compaction-triggered handoff cycles to route through the lighter
+// compact/resume path instead of full re-initialization. (GH#1965)
+func checkHandoffMarker(workDir string) {
+	markerPath := filepath.Join(workDir, constants.DirRuntime, constants.FileHandoffMarker)
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		// No marker = not post-handoff, normal startup
+		return
+	}
+
+	// Parse marker: first line is session ID, optional second line is reason
+	lines := strings.SplitN(strings.TrimSpace(string(data)), "\n", 2)
+	prevSession := strings.TrimSpace(lines[0])
+	if len(lines) > 1 {
+		primeHandoffReason = strings.TrimSpace(lines[1])
+	}
+
+	// Remove the marker FIRST so we don't warn twice
+	_ = os.Remove(markerPath)
+
+	// Output prominent warning
+	outputHandoffWarning(prevSession)
+}
+
+// checkHandoffMarkerDryRun checks for handoff marker without removing it (for --dry-run).
+func checkHandoffMarkerDryRun(workDir string) {
+	markerPath := filepath.Join(workDir, constants.DirRuntime, constants.FileHandoffMarker)
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		// No marker = not post-handoff, normal startup
+		explain(true, "Post-handoff: no handoff marker found")
+		return
+	}
+
+	// Parse marker: first line is session ID, optional second line is reason
+	lines := strings.SplitN(strings.TrimSpace(string(data)), "\n", 2)
+	prevSession := strings.TrimSpace(lines[0])
+	if len(lines) > 1 {
+		primeHandoffReason = strings.TrimSpace(lines[1])
+	}
+
+	explain(true, fmt.Sprintf("Post-handoff: marker found (predecessor: %s, reason: %s), marker NOT removed in dry-run", prevSession, primeHandoffReason))
+
+	// Output the warning but don't remove marker
+	outputHandoffWarning(prevSession)
 }

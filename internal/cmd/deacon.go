@@ -16,7 +16,7 @@ import (
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deacon"
-	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/nudge"
 	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
@@ -84,8 +84,15 @@ Detach with Ctrl-B D.`,
 var deaconStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Check Deacon session status",
-	Long:  `Check if the Deacon tmux session is currently running.`,
-	RunE:  runDeaconStatus,
+	Long: `Check if the Deacon tmux session is currently running.
+
+Shows whether the Deacon has an active tmux session and reports
+its session name. The Deacon is the town-level watchdog that
+receives heartbeats from the daemon.
+
+Examples:
+  gt deacon status`,
+	RunE: runDeaconStatus,
 }
 
 var deaconRestartCmd = &cobra.Command{
@@ -111,25 +118,6 @@ Examples:
   gt deacon heartbeat                    # Touch heartbeat with timestamp
   gt deacon heartbeat "checking mayor"   # Touch with action description`,
 	RunE: runDeaconHeartbeat,
-}
-
-var deaconTriggerPendingCmd = &cobra.Command{
-	Use:   "trigger-pending",
-	Short: "Trigger pending polecat spawns (bootstrap mode)",
-	Long: `Check inbox for POLECAT_STARTED messages and trigger ready polecats.
-
-⚠️  BOOTSTRAP MODE ONLY - Uses regex detection (ZFC violation acceptable).
-
-This command uses WaitForRuntimeReady (regex) to detect when the runtime is ready.
-This is appropriate for daemon bootstrap when no AI is available.
-
-In steady-state, the Deacon should use AI-based observation instead:
-  gt deacon pending     # View pending spawns with captured output
-  gt peek <session>     # Observe session output (AI analyzes)
-  gt nudge <session>    # Trigger when AI determines ready
-
-This command is typically called by the daemon during cold startup.`,
-	RunE: runDeaconTriggerPending,
 }
 
 var deaconHealthCheckCmd = &cobra.Command{
@@ -264,8 +252,9 @@ Example:
 }
 
 var deaconZombieScanCmd = &cobra.Command{
-	Use:   "zombie-scan",
-	Short: "Find and clean zombie Claude processes not in active tmux sessions",
+	Use:        "zombie-scan",
+	SuggestFor: []string{"orphan-scan", "orphan_scan", "orphan"},
+	Short:      "Find and clean zombie Claude processes not in active tmux sessions",
 	Long: `Find and clean zombie Claude processes not in active tmux sessions.
 
 Unlike cleanup-orphans (which uses TTY detection), zombie-scan uses tmux
@@ -287,8 +276,93 @@ Examples:
 	RunE: runDeaconZombieScan,
 }
 
+var deaconRedispatchCmd = &cobra.Command{
+	Use:   "redispatch <bead-id>",
+	Short: "Re-dispatch a recovered bead to an available polecat",
+	Long: `Re-dispatch a recovered bead from a dead polecat to an available polecat.
+
+When the Witness detects a dead polecat with abandoned work, it resets the bead
+to open status and sends a RECOVERED_BEAD mail to the Deacon. This command
+handles the re-dispatch:
+
+1. Checks re-dispatch state (how many times this bead has been re-dispatched)
+2. Rate-limits to prevent thrashing (cooldown between re-dispatches)
+3. If under the limit: runs 'gt sling <bead> <rig>' to re-dispatch
+4. If over the limit: escalates to Mayor instead of re-slinging
+
+Exit codes:
+  0 - Bead successfully re-dispatched or escalated
+  1 - Error occurred
+  2 - Bead in cooldown (try again later)
+  3 - Bead skipped (already claimed or non-open status)
+
+Examples:
+  gt deacon redispatch gt-abc123                    # Auto-detect rig from prefix
+  gt deacon redispatch gt-abc123 --rig gastown      # Explicit target rig
+  gt deacon redispatch gt-abc123 --max-attempts 5   # Allow 5 attempts before escalation
+  gt deacon redispatch gt-abc123 --cooldown 10m     # 10 minute cooldown between attempts`,
+	Args: cobra.ExactArgs(1),
+	RunE: runDeaconRedispatch,
+}
+
+var deaconRedispatchStateCmd = &cobra.Command{
+	Use:   "redispatch-state",
+	Short: "Show re-dispatch state for recovered beads",
+	Long: `Display the current re-dispatch tracking state including:
+- Attempt counts per bead
+- Cooldown status
+- Escalation history
+
+This helps the Deacon understand which recovered beads need attention.`,
+	RunE: runDeaconRedispatchState,
+}
+
+var deaconFeedStrandedCmd = &cobra.Command{
+	Use:   "feed-stranded",
+	Short: "Detect and feed stranded convoys automatically",
+	Long: `Detect stranded convoys and take mechanical actions where safe.
+
+A convoy is "stranded" when it is open AND either:
+- Has ready issues (open, unblocked, no assignee) but no workers
+- Has 0 tracked issues (empty — needs auto-close)
+- Has tracked issues but none are ready (needs agent review)
+
+This command:
+1. Runs 'gt convoy stranded --json' to find stranded convoys
+2. For feedable convoys (ready_count > 0): dispatches a dog via gt sling
+3. For empty convoys (tracked_count == 0): auto-closes via gt convoy check
+4. For tracked-but-not-ready convoys: surfaces raw data for deacon review
+5. Rate limits to avoid spawning too many dogs at once
+
+Rate limiting:
+- Per-cycle limit (default 3): max convoys fed per invocation
+- Per-convoy cooldown (default 10m): prevents re-feeding before dog finishes
+
+This is called by the Deacon during patrol. Run manually for debugging.
+
+Examples:
+  gt deacon feed-stranded                  # Feed stranded convoys
+  gt deacon feed-stranded --max-feeds 5    # Allow up to 5 feeds per cycle
+  gt deacon feed-stranded --cooldown 5m    # 5 minute per-convoy cooldown
+  gt deacon feed-stranded --json           # Machine-readable output`,
+	RunE: runDeaconFeedStranded,
+}
+
+var deaconFeedStrandedStateCmd = &cobra.Command{
+	Use:   "feed-stranded-state",
+	Short: "Show feed-stranded state for tracked convoys",
+	Long: `Display the current feed-stranded tracking state including:
+- Feed counts per convoy
+- Cooldown status
+- Last feed times
+
+This helps the Deacon understand which convoys have been recently fed.`,
+	RunE: runDeaconFeedStrandedState,
+}
+
 var (
-	triggerTimeout time.Duration
+	// Status flags
+	deaconStatusJSON bool
 
 	// Health check flags
 	healthCheckTimeout  time.Duration
@@ -308,6 +382,16 @@ var (
 
 	// Zombie scan flags
 	zombieScanDryRun bool
+
+	// Redispatch flags
+	redispatchRig         string
+	redispatchMaxAttempts int
+	redispatchCooldown    time.Duration
+
+	// Feed-stranded flags
+	feedStrandedMaxFeeds int
+	feedStrandedCooldown time.Duration
+	feedStrandedJSON     bool
 )
 
 func init() {
@@ -317,7 +401,6 @@ func init() {
 	deaconCmd.AddCommand(deaconStatusCmd)
 	deaconCmd.AddCommand(deaconRestartCmd)
 	deaconCmd.AddCommand(deaconHeartbeatCmd)
-	deaconCmd.AddCommand(deaconTriggerPendingCmd)
 	deaconCmd.AddCommand(deaconHealthCheckCmd)
 	deaconCmd.AddCommand(deaconForceKillCmd)
 	deaconCmd.AddCommand(deaconHealthStateCmd)
@@ -326,10 +409,13 @@ func init() {
 	deaconCmd.AddCommand(deaconResumeCmd)
 	deaconCmd.AddCommand(deaconCleanupOrphansCmd)
 	deaconCmd.AddCommand(deaconZombieScanCmd)
+	deaconCmd.AddCommand(deaconRedispatchCmd)
+	deaconCmd.AddCommand(deaconRedispatchStateCmd)
+	deaconCmd.AddCommand(deaconFeedStrandedCmd)
+	deaconCmd.AddCommand(deaconFeedStrandedStateCmd)
 
-	// Flags for trigger-pending
-	deaconTriggerPendingCmd.Flags().DurationVar(&triggerTimeout, "timeout", 2*time.Second,
-		"Timeout for checking if Claude is ready")
+	// Flags for status
+	deaconStatusCmd.Flags().BoolVar(&deaconStatusJSON, "json", false, "Output as JSON")
 
 	// Flags for health-check
 	deaconHealthCheckCmd.Flags().DurationVar(&healthCheckTimeout, "timeout", 30*time.Second,
@@ -358,6 +444,22 @@ func init() {
 	// Flags for zombie-scan
 	deaconZombieScanCmd.Flags().BoolVar(&zombieScanDryRun, "dry-run", false,
 		"List zombies without killing them")
+
+	// Flags for redispatch
+	deaconRedispatchCmd.Flags().StringVar(&redispatchRig, "rig", "",
+		"Target rig to re-dispatch to (auto-detected from bead prefix if omitted)")
+	deaconRedispatchCmd.Flags().IntVar(&redispatchMaxAttempts, "max-attempts", 0,
+		"Max re-dispatch attempts before escalating to Mayor (default: 3)")
+	deaconRedispatchCmd.Flags().DurationVar(&redispatchCooldown, "cooldown", 0,
+		"Minimum time between re-dispatches of same bead (default: 5m)")
+
+	// Flags for feed-stranded
+	deaconFeedStrandedCmd.Flags().IntVar(&feedStrandedMaxFeeds, "max-feeds", 0,
+		"Max convoys to feed per invocation (default: 3)")
+	deaconFeedStrandedCmd.Flags().DurationVar(&feedStrandedCooldown, "cooldown", 0,
+		"Minimum time between feeds of same convoy (default: 10m)")
+	deaconFeedStrandedCmd.Flags().BoolVar(&feedStrandedJSON, "json", false,
+		"Output results as JSON")
 
 	deaconStartCmd.Flags().StringVar(&deaconAgentOverride, "agent", "", "Agent alias to run the Deacon with (overrides town default)")
 	deaconAttachCmd.Flags().StringVar(&deaconAgentOverride, "agent", "", "Agent alias to run the Deacon with (overrides town default)")
@@ -407,9 +509,17 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 		return fmt.Errorf("creating deacon directory: %w", err)
 	}
 
+	// Resolve CLAUDE_CONFIG_DIR from accounts.json so deacon sessions
+	// use the correct account. Mirrors the daemon restart path (lifecycle.go).
+	accountsPath := constants.MayorAccountsPath(townRoot)
+	runtimeConfigDir, _, _ := config.ResolveAccountConfigDir(accountsPath, "")
+	if runtimeConfigDir == "" {
+		runtimeConfigDir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+
 	// Ensure runtime settings exist (autonomous role needs mail in SessionStart)
 	runtimeConfig := config.ResolveRoleAgentConfig("deacon", townRoot, deaconDir)
-	if err := runtime.EnsureSettingsForRole(deaconDir, "deacon", runtimeConfig); err != nil {
+	if err := runtime.EnsureSettingsForRole(deaconDir, deaconDir, "deacon", runtimeConfig); err != nil {
 		return fmt.Errorf("ensuring runtime settings: %w", err)
 	}
 
@@ -417,32 +527,45 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 		Recipient: "deacon",
 		Sender:    "daemon",
 		Topic:     "patrol",
-	}, "I am Deacon. First run `gt deacon heartbeat`. Then check gt hook, if empty create mol-deacon-patrol wisp and execute it.")
-	startupCmd, err := config.BuildAgentStartupCommandWithAgentOverride("deacon", "", townRoot, "", initialPrompt, agentOverride)
+	}, "I am Deacon. First run `gt deacon heartbeat`. Then check gt hook, and if it is empty run `gt sling mol-deacon-patrol deacon`, then execute the hook it creates.")
+	startupCmd, err := config.BuildStartupCommandFromConfig(config.AgentEnvConfig{
+		Role:             "deacon",
+		TownRoot:         townRoot,
+		RuntimeConfigDir: runtimeConfigDir,
+		Prompt:           initialPrompt,
+		Topic:            "patrol",
+		SessionName:      sessionName,
+	}, "", initialPrompt, agentOverride)
 	if err != nil {
 		return fmt.Errorf("building startup command: %w", err)
 	}
 
-	// Create session with command directly to avoid send-keys race condition.
-	// See: https://github.com/anthropics/gastown/issues/280
+	// Compute env vars BEFORE creating the session so they reach the agent's
+	// subprocesses (e.g., bd) via tmux -e flags. SetEnvironment after creation
+	// only affects newly spawned panes, not the running pane's tree (gt-neycp).
+	envVars := config.AgentEnv(config.AgentEnvConfig{
+		Role:             "deacon",
+		TownRoot:         townRoot,
+		RuntimeConfigDir: runtimeConfigDir,
+		Agent:            agentOverride,
+	})
+
+	// Create session with command and env vars via -e flags so the initial
+	// shell (and subprocesses Claude spawns) inherit them from the start.
+	// See: https://github.com/anthropics/gastown/issues/280 (race condition fix)
 	fmt.Println("Starting Deacon session...")
-	if err := t.NewSessionWithCommand(sessionName, deaconDir, startupCmd); err != nil {
+	if err := t.NewSessionWithCommandAndEnv(sessionName, deaconDir, startupCmd, envVars); err != nil {
 		return fmt.Errorf("creating session: %w", err)
 	}
 
-	// Set environment (non-fatal: session works without these)
-	// Use centralized AgentEnv for consistency across all role startup paths
-	envVars := config.AgentEnv(config.AgentEnvConfig{
-		Role:     "deacon",
-		TownRoot: townRoot,
-	})
-	for k, v := range envVars {
-		_ = t.SetEnvironment(sessionName, k, v)
+	// Record agent's pane_id for ZFC-compliant liveness checks (gt-qmsx).
+	if paneID, err := t.GetPaneID(sessionName); err == nil {
+		_ = t.SetEnvironment(sessionName, "GT_PANE_ID", paneID)
 	}
 
 	// Apply Deacon theme (non-fatal: theming failure doesn't affect operation)
 	// Note: ConfigureGasTownSession includes cycle bindings
-	theme := tmux.DeaconTheme()
+	theme := tmux.ResolveSessionTheme(townRoot, "", "deacon", "")
 	_ = t.ConfigureGasTownSession(sessionName, theme, "", "Deacon", "health-check")
 
 	// Wait for Claude to start
@@ -450,16 +573,33 @@ func startDeaconSession(t *tmux.Tmux, sessionName, agentOverride string) error {
 		return fmt.Errorf("waiting for deacon to start: %w", err)
 	}
 
-	// Accept bypass permissions warning dialog if it appears.
-	// This prevents hangs on systems where Claude prompts for permissions.
-	_ = t.AcceptBypassPermissionsWarning(sessionName)
+	// Accept startup dialogs (workspace trust + bypass permissions) if they appear.
+	_ = t.AcceptStartupDialogs(sessionName)
 
 	time.Sleep(constants.ShutdownNotifyDelay)
 
-	runtimeCfg := config.LoadRuntimeConfig("")
+	deaconTownRoot, _ := workspace.FindFromCwdOrError()
+	runtimeCfg := config.ResolveRoleAgentConfig("deacon", deaconTownRoot, "")
 	_ = runtime.RunStartupFallback(t, sessionName, "deacon", runtimeCfg)
+	startDeaconNudgePoller(townRoot, sessionName)
 
 	return nil
+}
+
+func startDeaconNudgePoller(townRoot, sessionName string) {
+	if _, pollerErr := nudge.StartPoller(townRoot, sessionName); pollerErr != nil {
+		style.PrintWarning("could not start nudge poller for %s: %v", sessionName, pollerErr)
+	}
+}
+
+func stopDeaconNudgePoller(sessionName string) {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return
+	}
+	if pollerErr := nudge.StopPoller(townRoot, sessionName); pollerErr != nil {
+		style.PrintWarning("could not stop nudge poller for %s: %v", sessionName, pollerErr)
+	}
 }
 
 func runDeaconStop(cmd *cobra.Command, args []string) error {
@@ -477,6 +617,7 @@ func runDeaconStop(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Println("Stopping Deacon session...")
+	stopDeaconNudgePoller(sessionName)
 
 	// Try graceful shutdown first (best-effort interrupt)
 	_ = t.SendKeysRaw(sessionName, "C-c")
@@ -515,31 +656,87 @@ func runDeaconAttach(cmd *cobra.Command, args []string) error {
 	return attachToTmuxSession(sessionName)
 }
 
+// DeaconStatusOutput is the JSON-serializable status of the Deacon.
+type DeaconStatusOutput struct {
+	Running   bool             `json:"running"`
+	Paused    bool             `json:"paused"`
+	Session   string           `json:"session"`
+	Heartbeat *HeartbeatStatus `json:"heartbeat,omitempty"`
+}
+
+// HeartbeatStatus is the JSON-serializable heartbeat info.
+type HeartbeatStatus struct {
+	Timestamp  time.Time `json:"timestamp"`
+	AgeSec     float64   `json:"age_seconds"`
+	Cycle      int64     `json:"cycle"`
+	LastAction string    `json:"last_action,omitempty"`
+	Fresh      bool      `json:"fresh"`
+	Stale      bool      `json:"stale"`
+	VeryStale  bool      `json:"very_stale"`
+}
+
 func runDeaconStatus(cmd *cobra.Command, args []string) error {
 	t := tmux.NewTmux()
 
 	sessionName := getDeaconSessionName()
-
-	// Check pause state first (most important)
 	townRoot, _ := workspace.FindFromCwdOrError()
+
+	// Gather state
+	paused := false
+	var pauseState *deacon.PauseState
 	if townRoot != "" {
-		paused, state, err := deacon.IsPaused(townRoot)
-		if err == nil && paused {
-			fmt.Printf("%s DEACON PAUSED\n", style.Bold.Render("⏸️"))
-			if state.Reason != "" {
-				fmt.Printf("  Reason: %s\n", state.Reason)
-			}
-			fmt.Printf("  Paused at: %s\n", state.PausedAt.Format(time.RFC3339))
-			fmt.Printf("  Paused by: %s\n", state.PausedBy)
-			fmt.Println()
-			fmt.Printf("Resume with: %s\n", style.Dim.Render("gt deacon resume"))
-			fmt.Println()
+		var err error
+		paused, pauseState, err = deacon.IsPaused(townRoot)
+		if err != nil {
+			paused = false
 		}
 	}
 
 	running, err := t.HasSession(sessionName)
 	if err != nil {
 		return fmt.Errorf("checking session: %w", err)
+	}
+
+	// Read heartbeat
+	var hbStatus *HeartbeatStatus
+	if townRoot != "" {
+		if hb := deacon.ReadHeartbeat(townRoot); hb != nil {
+			hbStatus = &HeartbeatStatus{
+				Timestamp:  hb.Timestamp,
+				AgeSec:     hb.Age().Seconds(),
+				Cycle:      hb.Cycle,
+				LastAction: hb.LastAction,
+				Fresh:      hb.IsFresh(),
+				Stale:      hb.IsStale(),
+				VeryStale:  hb.IsVeryStale(),
+			}
+		}
+	}
+
+	// JSON output
+	if deaconStatusJSON {
+		out := DeaconStatusOutput{
+			Running:   running,
+			Paused:    paused,
+			Session:   sessionName,
+			Heartbeat: hbStatus,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	// Human-readable output
+	if paused && pauseState != nil {
+		fmt.Printf("%s DEACON PAUSED\n", style.Bold.Render("⏸️"))
+		if pauseState.Reason != "" {
+			fmt.Printf("  Reason: %s\n", pauseState.Reason)
+		}
+		fmt.Printf("  Paused at: %s\n", pauseState.PausedAt.Format(time.RFC3339))
+		fmt.Printf("  Paused by: %s\n", pauseState.PausedBy)
+		fmt.Println()
+		fmt.Printf("Resume with: %s\n", style.Dim.Render("gt deacon resume"))
+		fmt.Println()
 	}
 
 	if running {
@@ -555,7 +752,6 @@ func runDeaconStatus(cmd *cobra.Command, args []string) error {
 				style.Bold.Render("running"))
 			fmt.Printf("  Status: %s\n", status)
 			fmt.Printf("  Created: %s\n", info.Created)
-			fmt.Printf("\nAttach with: %s\n", style.Dim.Render("gt deacon attach"))
 		} else {
 			fmt.Printf("%s Deacon session is %s\n",
 				style.Bold.Render("●"),
@@ -566,6 +762,31 @@ func runDeaconStatus(cmd *cobra.Command, args []string) error {
 			style.Dim.Render("○"),
 			"not running")
 		fmt.Printf("\nStart with: %s\n", style.Dim.Render("gt deacon start"))
+	}
+
+	// Heartbeat info (shown after session status)
+	if hbStatus != nil {
+		fmt.Println()
+		ageDur := time.Duration(hbStatus.AgeSec * float64(time.Second))
+		fmt.Printf("  Heartbeat: %s ago (cycle %d)\n",
+			ageDur.Round(time.Second), hbStatus.Cycle)
+		if hbStatus.LastAction != "" {
+			fmt.Printf("  Last action: %s\n", hbStatus.LastAction)
+		}
+		health := "fresh"
+		if hbStatus.VeryStale {
+			health = "very stale"
+		} else if hbStatus.Stale {
+			health = "stale"
+		}
+		fmt.Printf("  Health: %s\n", health)
+	} else if townRoot != "" {
+		fmt.Println()
+		fmt.Printf("  Heartbeat: %s\n", style.Dim.Render("no heartbeat file"))
+	}
+
+	if running {
+		fmt.Printf("\nAttach with: %s\n", style.Dim.Render("gt deacon attach"))
 	}
 
 	return nil
@@ -584,6 +805,8 @@ func runDeaconRestart(cmd *cobra.Command, args []string) error {
 	fmt.Println("Restarting Deacon...")
 
 	if running {
+		stopDeaconNudgePoller(sessionName)
+
 		// Kill existing session.
 		// Use KillSessionWithProcesses to ensure all descendant processes are killed.
 		if err := t.KillSessionWithProcesses(sessionName); err != nil {
@@ -625,72 +848,13 @@ func runDeaconHeartbeat(cmd *cobra.Command, args []string) error {
 		action = strings.Join(args, " ")
 	}
 
+	if err := syncDeaconHeartbeatStores(townRoot, action); err != nil {
+		return fmt.Errorf("updating heartbeat: %w", err)
+	}
 	if action != "" {
-		if err := deacon.TouchWithAction(townRoot, action, 0, 0); err != nil {
-			return fmt.Errorf("updating heartbeat: %w", err)
-		}
 		fmt.Printf("%s Heartbeat updated: %s\n", style.Bold.Render("✓"), action)
 	} else {
-		if err := deacon.Touch(townRoot); err != nil {
-			return fmt.Errorf("updating heartbeat: %w", err)
-		}
 		fmt.Printf("%s Heartbeat updated\n", style.Bold.Render("✓"))
-	}
-
-	return nil
-}
-
-func runDeaconTriggerPending(cmd *cobra.Command, args []string) error {
-	townRoot, err := workspace.FindFromCwdOrError()
-	if err != nil {
-		return fmt.Errorf("not in a Gas Town workspace: %w", err)
-	}
-
-	// Step 1: Check inbox for new POLECAT_STARTED messages
-	pending, err := polecat.CheckInboxForSpawns(townRoot)
-	if err != nil {
-		return fmt.Errorf("checking inbox: %w", err)
-	}
-
-	if len(pending) == 0 {
-		fmt.Printf("%s No pending spawns\n", style.Dim.Render("○"))
-		return nil
-	}
-
-	fmt.Printf("%s Found %d pending spawn(s)\n", style.Bold.Render("●"), len(pending))
-
-	// Step 2: Try to trigger each pending spawn
-	results, err := polecat.TriggerPendingSpawns(townRoot, triggerTimeout)
-	if err != nil {
-		return fmt.Errorf("triggering: %w", err)
-	}
-
-	// Report results
-	triggered := 0
-	for _, r := range results {
-		if r.Triggered {
-			triggered++
-			fmt.Printf("  %s Triggered %s/%s\n",
-				style.Bold.Render("✓"),
-				r.Spawn.Rig, r.Spawn.Polecat)
-		} else if r.Error != nil {
-			fmt.Printf("  %s %s/%s: %v\n",
-				style.Dim.Render("⚠"),
-				r.Spawn.Rig, r.Spawn.Polecat, r.Error)
-		}
-	}
-
-	// Step 3: Prune stale pending spawns (older than 5 minutes)
-	pruned, _ := polecat.PruneStalePending(townRoot, 5*time.Minute)
-	if pruned > 0 {
-		fmt.Printf("  %s Pruned %d stale spawn(s)\n", style.Dim.Render("○"), pruned)
-	}
-
-	// Summary
-	remaining := len(pending) - triggered
-	if remaining > 0 {
-		fmt.Printf("%s %d spawn(s) still waiting for Claude\n",
-			style.Dim.Render("○"), remaining)
 	}
 
 	return nil
@@ -742,22 +906,30 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 	// Record ping
 	agentState.RecordPing()
 
-	// Send health check nudge
-	if err := t.NudgeSession(sessionName, "HEALTH_CHECK: respond with any action to confirm responsiveness"); err != nil {
-		return fmt.Errorf("sending nudge: %w", err)
+	// Send health check nudge via immediate delivery (not queued).
+	// Health checks MUST interrupt to test liveness — queued delivery would
+	// defer until the next turn boundary, causing the 30s timeout to expire
+	// and producing false negatives that kill healthy agents.
+	healthMsg := "HEALTH_CHECK: respond with any action to confirm responsiveness"
+	if err := t.NudgeSession(sessionName, healthMsg); err != nil {
+		return fmt.Errorf("sending health check nudge: %w", err)
 	}
 
-	// Get baseline time AFTER sending nudge to avoid false positives.
-	// If we get the time before the nudge and the bead doesn't exist (time.Time{}),
-	// any subsequent update would incorrectly appear as a response.
-	// By getting the baseline after the nudge, we ensure we're only detecting
-	// activity that happens in response to our health check.
+	// Get baseline times AFTER sending nudge to avoid false positives.
+	// By sampling after the nudge, we only detect activity caused by our check.
 	baselineTime, err := getAgentBeadUpdateTime(townRoot, beadID)
 	if err != nil {
 		// Bead might not exist yet - use current time as baseline
 		// This way only updates AFTER this point count as responses
 		baselineTime = time.Now()
 	}
+
+	// Also capture baseline tmux session activity time.
+	// This is the secondary response signal: if the session shows new output
+	// after our nudge, the agent is alive and processing — even if it hasn't
+	// updated its bead (e.g., witness agents that respond in prose rather than
+	// via a structured bead-update channel).
+	baselineActivity, activityErr := t.GetSessionActivity(sessionName)
 
 	fmt.Printf("%s Sent HEALTH_CHECK to %s, waiting %s...\n",
 		style.Bold.Render("→"), agent, healthCheckTimeout)
@@ -777,15 +949,23 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 		case <-ctx.Done():
 			goto Done
 		case <-ticker.C:
+			// Primary signal: bead update (structured response channel)
 			newTime, err := getAgentBeadUpdateTime(townRoot, beadID)
-			if err != nil {
-				continue
-			}
-
-			// If bead was updated after our baseline, agent responded
-			if newTime.After(baselineTime) {
+			if err == nil && newTime.After(baselineTime) {
 				responded = true
 				goto Done
+			}
+
+			// Secondary signal: tmux session activity (prose/command response)
+			// Agents like the Witness respond to HEALTH_CHECK by running commands
+			// in their session, producing output, but may not update their bead.
+			// Session activity is a reliable liveness signal for these agents.
+			if activityErr == nil {
+				newActivity, err := t.GetSessionActivity(sessionName)
+				if err == nil && newActivity.After(baselineActivity) {
+					responded = true
+					goto Done
+				}
 			}
 		}
 	}
@@ -814,7 +994,7 @@ Done:
 	// Check if force-kill threshold reached
 	if agentState.ShouldForceKill(healthCheckFailures) {
 		fmt.Printf("%s Agent %s should be force-killed\n", style.Bold.Render("✗"), agent)
-		os.Exit(2) // Exit code 2 = should force-kill
+		return NewSilentExit(2) // Exit code 2 = should force-kill
 	}
 
 	return nil
@@ -957,9 +1137,9 @@ func runDeaconHealthState(cmd *cobra.Command, args []string) error {
 // Note: Town-level agents (Mayor, Deacon) use hq- prefix bead IDs stored in town beads.
 func agentAddressToIDs(address string) (beadID, sessionName string, err error) {
 	switch address {
-	case "deacon":
+	case constants.RoleDeacon:
 		return beads.DeaconBeadIDTown(), session.DeaconSessionName(), nil
-	case "mayor":
+	case constants.RoleMayor:
 		return beads.MayorBeadIDTown(), session.MayorSessionName(), nil
 	}
 
@@ -969,10 +1149,10 @@ func agentAddressToIDs(address string) (beadID, sessionName string, err error) {
 		// rig/role: "gastown/witness", "gastown/refinery"
 		rig, role := parts[0], parts[1]
 		switch role {
-		case "witness":
-			return fmt.Sprintf("gt-%s-witness", rig), fmt.Sprintf("gt-%s-witness", rig), nil
-		case "refinery":
-			return fmt.Sprintf("gt-%s-refinery", rig), fmt.Sprintf("gt-%s-refinery", rig), nil
+		case constants.RoleWitness:
+			return session.WitnessSessionName(session.PrefixFor(rig)), session.WitnessSessionName(session.PrefixFor(rig)), nil
+		case constants.RoleRefinery:
+			return session.RefinerySessionName(session.PrefixFor(rig)), session.RefinerySessionName(session.PrefixFor(rig)), nil
 		default:
 			return "", "", fmt.Errorf("unknown role: %s", role)
 		}
@@ -981,9 +1161,9 @@ func agentAddressToIDs(address string) (beadID, sessionName string, err error) {
 		rig, agentType, name := parts[0], parts[1], parts[2]
 		switch agentType {
 		case "polecats":
-			return fmt.Sprintf("gt-%s-polecat-%s", rig, name), fmt.Sprintf("gt-%s-%s", rig, name), nil
-		case "crew":
-			return fmt.Sprintf("gt-%s-crew-%s", rig, name), fmt.Sprintf("gt-%s-crew-%s", rig, name), nil
+			return session.PolecatSessionName(session.PrefixFor(rig), name), session.PolecatSessionName(session.PrefixFor(rig), name), nil
+		case constants.RoleCrew:
+			return session.CrewSessionName(session.PrefixFor(rig), name), session.CrewSessionName(session.PrefixFor(rig), name), nil
 		default:
 			return "", "", fmt.Errorf("unknown agent type: %s", agentType)
 		}
@@ -1030,10 +1210,7 @@ func updateAgentBeadState(townRoot, agent, state, _ string) { // reason unused b
 		return
 	}
 
-	// Use bd agent state command
-	cmd := exec.Command("bd", "agent", "state", beadID, state)
-	cmd.Dir = townRoot
-	_ = cmd.Run() // Best effort
+	_ = beads.New(townRoot).UpdateAgentState(beadID, state) // Best effort
 }
 
 // runDeaconStaleHooks finds and unhooks stale hooked beads.
@@ -1087,6 +1264,31 @@ func runDeaconStaleHooks(cmd *cobra.Command, args []string) error {
 
 		fmt.Printf("  %s %s: %s (age: %s, assignee: %s)\n",
 			status, r.BeadID, action, r.Age, r.Assignee)
+
+		// Surface partial work warnings
+		if r.PartialWork {
+			var details []string
+			if r.WorktreeDirty {
+				details = append(details, "uncommitted changes")
+			}
+			if r.UnpushedCount > 0 {
+				details = append(details, fmt.Sprintf("%d unpushed commit(s)", r.UnpushedCount))
+			}
+			fmt.Printf("    %s partial work detected: %s\n",
+				style.Bold.Render("⚠"), strings.Join(details, ", "))
+		}
+		if r.WorktreeError != "" {
+			fmt.Printf("    %s worktree check failed: %s\n",
+				style.Dim.Render("⚠"), r.WorktreeError)
+		}
+	}
+
+	// Count beads with partial work
+	partialWorkCount := 0
+	for _, r := range result.Results {
+		if r.PartialWork {
+			partialWorkCount++
+		}
 	}
 
 	// Summary
@@ -1096,6 +1298,10 @@ func runDeaconStaleHooks(cmd *cobra.Command, args []string) error {
 	} else if result.Unhooked > 0 {
 		fmt.Printf("\n%s Unhooked %d stale bead(s)\n",
 			style.Bold.Render("✓"), result.Unhooked)
+	}
+	if partialWorkCount > 0 {
+		fmt.Printf("%s %d bead(s) had partial work in worktree\n",
+			style.Bold.Render("⚠"), partialWorkCount)
 	}
 
 	return nil
@@ -1124,6 +1330,13 @@ func runDeaconPause(cmd *cobra.Command, args []string) error {
 	// Pause the Deacon
 	if err := deacon.Pause(townRoot, pauseReason, "human"); err != nil {
 		return fmt.Errorf("pausing Deacon: %w", err)
+	}
+
+	// Write agent_state=paused to the Deacon bead so the stuck-agent-dog plugin
+	// (and other ZFC readers) see authoritative pause state without inferring
+	// from heartbeat mtime. hq-sa8de Phase A.
+	if err := beads.New(townRoot).UpdateAgentState(beads.DeaconBeadIDTown(), string(beads.AgentStatePaused)); err != nil {
+		style.PrintWarning("could not sync agent_state=paused to Deacon bead: %v", err)
 	}
 
 	fmt.Printf("%s Deacon paused\n", style.Bold.Render("⏸️"))
@@ -1160,6 +1373,12 @@ func runDeaconResume(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("resuming Deacon: %w", err)
 	}
 
+	// Write agent_state=idle to the Deacon bead. The Deacon will transition to
+	// patrolling on its next cycle. hq-sa8de Phase A.
+	if err := beads.New(townRoot).UpdateAgentState(beads.DeaconBeadIDTown(), string(beads.AgentStateIdle)); err != nil {
+		style.PrintWarning("could not sync agent_state=idle to Deacon bead: %v", err)
+	}
+
 	fmt.Printf("%s Deacon resumed\n", style.Bold.Render("▶️"))
 	fmt.Println("The Deacon can now perform patrol actions.")
 
@@ -1190,15 +1409,19 @@ func runDeaconCleanupOrphans(cmd *cobra.Command, args []string) error {
 	// Report results
 	var terminated, escalated, unkillable int
 	for _, r := range results {
+		town := r.Process.TownRoot
+		if town == "" {
+			town = "unknown"
+		}
 		switch r.Signal {
 		case "SIGTERM":
-			fmt.Printf("  %s Sent SIGTERM to PID %d (%s)\n", style.Bold.Render("→"), r.Process.PID, r.Process.Cmd)
+			fmt.Printf("  %s Sent SIGTERM to PID %d (%s) town=%s\n", style.Bold.Render("→"), r.Process.PID, r.Process.Cmd, town)
 			terminated++
 		case "SIGKILL":
-			fmt.Printf("  %s Escalated to SIGKILL for PID %d (%s)\n", style.Bold.Render("!"), r.Process.PID, r.Process.Cmd)
+			fmt.Printf("  %s Escalated to SIGKILL for PID %d (%s) town=%s\n", style.Bold.Render("!"), r.Process.PID, r.Process.Cmd, town)
 			escalated++
 		case "UNKILLABLE":
-			fmt.Printf("  %s WARNING: PID %d (%s) survived SIGKILL\n", style.Bold.Render("⚠"), r.Process.PID, r.Process.Cmd)
+			fmt.Printf("  %s WARNING: PID %d (%s) survived SIGKILL town=%s\n", style.Bold.Render("⚠"), r.Process.PID, r.Process.Cmd, town)
 			unkillable++
 		}
 	}
@@ -1236,8 +1459,12 @@ func runDeaconZombieScan(cmd *cobra.Command, args []string) error {
 	if zombieScanDryRun {
 		for _, z := range zombies {
 			ageStr := fmt.Sprintf("%dm", z.Age/60)
-			fmt.Printf("  %s PID %d (%s) TTY=%s age=%s\n",
-				style.Dim.Render("→"), z.PID, z.Cmd, z.TTY, ageStr)
+			town := z.TownRoot
+			if town == "" {
+				town = "unknown"
+			}
+			fmt.Printf("  %s PID %d (%s) TTY=%s age=%s town=%s\n",
+				style.Dim.Render("→"), z.PID, z.Cmd, z.TTY, ageStr, town)
 		}
 		fmt.Printf("%s Dry run - no processes killed\n", style.Dim.Render("○"))
 		return nil
@@ -1252,18 +1479,22 @@ func runDeaconZombieScan(cmd *cobra.Command, args []string) error {
 	// Report results
 	var terminated, escalated, unkillable int
 	for _, r := range results {
+		town := r.Process.TownRoot
+		if town == "" {
+			town = "unknown"
+		}
 		switch r.Signal {
 		case "SIGTERM":
-			fmt.Printf("  %s Sent SIGTERM to PID %d (%s) TTY=%s\n",
-				style.Bold.Render("→"), r.Process.PID, r.Process.Cmd, r.Process.TTY)
+			fmt.Printf("  %s Sent SIGTERM to PID %d (%s) TTY=%s town=%s\n",
+				style.Bold.Render("→"), r.Process.PID, r.Process.Cmd, r.Process.TTY, town)
 			terminated++
 		case "SIGKILL":
-			fmt.Printf("  %s Escalated to SIGKILL for PID %d (%s)\n",
-				style.Bold.Render("!"), r.Process.PID, r.Process.Cmd)
+			fmt.Printf("  %s Escalated to SIGKILL for PID %d (%s) town=%s\n",
+				style.Bold.Render("!"), r.Process.PID, r.Process.Cmd, town)
 			escalated++
 		case "UNKILLABLE":
-			fmt.Printf("  %s WARNING: PID %d (%s) survived SIGKILL\n",
-				style.Bold.Render("⚠"), r.Process.PID, r.Process.Cmd)
+			fmt.Printf("  %s WARNING: PID %d (%s) survived SIGKILL town=%s\n",
+				style.Bold.Render("⚠"), r.Process.PID, r.Process.Cmd, town)
 			unkillable++
 		}
 	}
@@ -1277,6 +1508,188 @@ func runDeaconZombieScan(cmd *cobra.Command, args []string) error {
 			summary += fmt.Sprintf(" (%d unkillable)", unkillable)
 		}
 		fmt.Printf("%s %s\n", style.Bold.Render("✓"), summary)
+	}
+
+	return nil
+}
+
+// runDeaconRedispatch handles re-dispatching a recovered bead.
+func runDeaconRedispatch(cmd *cobra.Command, args []string) error {
+	beadID := args[0]
+
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return fmt.Errorf("not in a Gas Town workspace: %w", err)
+	}
+
+	result := deacon.Redispatch(townRoot, beadID, redispatchRig, redispatchMaxAttempts, redispatchCooldown)
+
+	switch result.Action {
+	case "redispatched":
+		fmt.Printf("%s %s\n", style.Bold.Render("✓"), result.Message)
+		return nil
+
+	case "escalated":
+		fmt.Printf("%s %s\n", style.Bold.Render("⚠"), result.Message)
+		if result.Error != nil {
+			return result.Error
+		}
+		return nil
+
+	case "already-escalated":
+		fmt.Printf("%s %s\n", style.Dim.Render("○"), result.Message)
+		return nil
+
+	case "cooldown":
+		fmt.Printf("%s %s\n", style.Dim.Render("○"), result.Message)
+		return NewSilentExit(2)
+
+	case "skipped":
+		fmt.Printf("%s %s\n", style.Dim.Render("○"), result.Message)
+		return NewSilentExit(3)
+
+	case "error":
+		if result.Error != nil {
+			return result.Error
+		}
+		return fmt.Errorf("redispatch failed: %s", result.Message)
+
+	default:
+		return fmt.Errorf("unexpected redispatch result: %s", result.Action)
+	}
+}
+
+// runDeaconRedispatchState shows the current re-dispatch state.
+func runDeaconRedispatchState(cmd *cobra.Command, args []string) error {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return fmt.Errorf("not in a Gas Town workspace: %w", err)
+	}
+
+	state, err := deacon.LoadRedispatchState(townRoot)
+	if err != nil {
+		return fmt.Errorf("loading redispatch state: %w", err)
+	}
+
+	if len(state.Beads) == 0 {
+		fmt.Printf("%s No re-dispatch state recorded\n", style.Dim.Render("○"))
+		return nil
+	}
+
+	fmt.Printf("%s Re-dispatch State (updated %s)\n\n",
+		style.Bold.Render("●"),
+		state.LastUpdated.Format(time.RFC3339))
+
+	for beadID, beadState := range state.Beads {
+		fmt.Printf("Bead: %s\n", style.Bold.Render(beadID))
+		fmt.Printf("  Attempts: %d\n", beadState.AttemptCount)
+
+		if !beadState.LastAttemptTime.IsZero() {
+			fmt.Printf("  Last attempt: %s ago\n", time.Since(beadState.LastAttemptTime).Round(time.Second))
+		}
+		if beadState.LastRig != "" {
+			fmt.Printf("  Last rig: %s\n", beadState.LastRig)
+		}
+		if beadState.Escalated {
+			fmt.Printf("  Escalated: YES (at %s)\n", beadState.EscalatedAt.Format(time.RFC3339))
+		}
+
+		cooldown := deacon.DefaultRedispatchCooldown
+		if beadState.IsInCooldown(cooldown) {
+			remaining := beadState.CooldownRemaining(cooldown)
+			fmt.Printf("  Cooldown: %s remaining\n", remaining.Round(time.Second))
+		}
+		fmt.Println()
+	}
+
+	return nil
+}
+
+// runDeaconFeedStranded detects stranded convoys and feeds them.
+func runDeaconFeedStranded(cmd *cobra.Command, args []string) error {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return fmt.Errorf("not in a Gas Town workspace: %w", err)
+	}
+
+	result := deacon.FeedStranded(townRoot, feedStrandedMaxFeeds, feedStrandedCooldown)
+
+	// JSON output
+	if feedStrandedJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(result)
+	}
+
+	// Human-readable output
+	if len(result.Details) == 0 {
+		fmt.Printf("%s No stranded convoys found\n", style.Dim.Render("○"))
+		return nil
+	}
+
+	for _, d := range result.Details {
+		switch d.Action {
+		case "fed":
+			fmt.Printf("  %s %s: %s\n", style.Bold.Render("✓"), d.ConvoyID, d.Message)
+		case "closed":
+			fmt.Printf("  %s %s: %s\n", style.Bold.Render("✓"), d.ConvoyID, d.Message)
+		case "needs_attention":
+			fmt.Printf("  %s %s: %s\n", style.Warning.Render("?"), d.ConvoyID, d.Message)
+		case "cooldown":
+			fmt.Printf("  %s %s: %s\n", style.Dim.Render("○"), d.ConvoyID, d.Message)
+		case "limit":
+			fmt.Printf("  %s %s: %s\n", style.Dim.Render("○"), d.ConvoyID, d.Message)
+		case "error":
+			id := d.ConvoyID
+			if id == "" {
+				id = "(general)"
+			}
+			fmt.Printf("  %s %s: %s\n", style.Dim.Render("✗"), id, d.Message)
+		}
+	}
+
+	// Summary
+	fmt.Printf("\n%s Fed: %d, Closed: %d, Needs attention: %d, Skipped: %d, Errors: %d\n",
+		style.Bold.Render("●"), result.Fed, result.Closed, result.NeedsAttention, result.Skipped, result.Errors)
+
+	return nil
+}
+
+// runDeaconFeedStrandedState shows the current feed-stranded state.
+func runDeaconFeedStrandedState(cmd *cobra.Command, args []string) error {
+	townRoot, err := workspace.FindFromCwdOrError()
+	if err != nil {
+		return fmt.Errorf("not in a Gas Town workspace: %w", err)
+	}
+
+	state, err := deacon.LoadFeedStrandedState(townRoot)
+	if err != nil {
+		return fmt.Errorf("loading feed-stranded state: %w", err)
+	}
+
+	if len(state.Convoys) == 0 {
+		fmt.Printf("%s No feed-stranded state recorded yet\n", style.Dim.Render("○"))
+		return nil
+	}
+
+	fmt.Printf("%s Feed-Stranded State (updated %s)\n\n",
+		style.Bold.Render("●"),
+		state.LastUpdated.Format(time.RFC3339))
+
+	for convoyID, convoyState := range state.Convoys {
+		fmt.Printf("Convoy: %s\n", style.Bold.Render(convoyID))
+		fmt.Printf("  Feed count: %d\n", convoyState.FeedCount)
+
+		if !convoyState.LastFeedTime.IsZero() {
+			fmt.Printf("  Last feed: %s ago\n", time.Since(convoyState.LastFeedTime).Round(time.Second))
+		}
+
+		cooldown := deacon.DefaultFeedCooldown
+		if convoyState.IsInCooldown(cooldown) {
+			remaining := convoyState.CooldownRemaining(cooldown)
+			fmt.Printf("  Cooldown: %s remaining\n", remaining.Round(time.Second))
+		}
+		fmt.Println()
 	}
 
 	return nil

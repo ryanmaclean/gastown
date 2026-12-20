@@ -2,25 +2,31 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/cli"
 	"github.com/steveyegge/gastown/internal/config"
+	"github.com/steveyegge/gastown/internal/polecat"
+	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
+	"github.com/steveyegge/gastown/internal/telemetry"
 	"github.com/steveyegge/gastown/internal/ui"
 	"github.com/steveyegge/gastown/internal/version"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
 
 var rootCmd = &cobra.Command{
-	Use:     "gt", // Updated in init() based on GT_COMMAND
-	Short:   "Gas Town - Multi-agent workspace manager",
-	Version: Version,
-	Long:    "", // Updated in init() based on GT_COMMAND
+	Use:               "gt", // Updated in init() based on GT_COMMAND
+	Short:             "Gas Town - Multi-agent workspace manager",
+	Version:           Version,
+	Long:              "", // Updated in init() based on GT_COMMAND
 	PersistentPreRunE: persistentPreRun,
 }
 
@@ -35,53 +41,70 @@ across distributed teams of AI agents working on shared codebases.`, cmdName)
 }
 
 // Commands that don't require beads to be installed/checked.
-// NOTE: Gas Town has migrated to Dolt for beads storage. The bd version
-// check is obsolete. Exempt all common commands.
+// These commands should work even when bd is missing or outdated.
 var beadsExemptCommands = map[string]bool{
-	"version":    true,
-	"help":       true,
-	"completion": true,
-	"crew":       true,
-	"polecat":    true,
-	"witness":    true,
-	"refinery":   true,
-	"status":     true,
-	"mail":       true,
-	"hook":       true,
-	"prime":      true,
-	"nudge":      true,
-	"seance":     true,
-	"doctor":     true,
-	"dolt":       true,
-	"handoff":    true,
-	"costs":      true,
-	"feed":       true,
-	"rig":        true,
-	"config":     true,
-	"install":    true,
-	"tap":        true,
-	"dnd":        true,
-	"krc":        true, // KRC doesn't require beads
+	"version":       true,
+	"help":          true,
+	"completion":    true,
+	"crew":          true,
+	"polecat":       true,
+	"witness":       true,
+	"refinery":      true,
+	"status":        true,
+	"status-line":   true,
+	"mail":          true,
+	"hook":          true,
+	"prime":         true,
+	"nudge":         true,
+	"seance":        true,
+	"doctor":        true,
+	"dolt":          true,
+	"handoff":       true,
+	"costs":         true,
+	"feed":          true,
+	"rig":           true,
+	"scheduler":     true,
+	"config":        true,
+	"install":       true,
+	"tap":           true,
+	"dnd":           true,
+	"estop":         true, // E-stop must work when Dolt is down
+	"thaw":          true, // Thaw must work when Dolt is down
+	"signal":        true, // Hook signal handlers must be fast, handle beads internally
+	"metrics":       true, // Metrics reads local JSONL, no beads needed
+	"krc":           true, // KRC doesn't require beads
+	"run-migration": true, // Migration orchestrator handles its own beads checks
+	"health":        true, // Health check doesn't require beads
+	"upgrade":       true, // Post-install migration orchestrator
+	"heartbeat":     true, // Heartbeat state update — must be fast and dependency-free
 }
 
 // Commands exempt from the town root branch warning.
 // These are commands that help fix the problem or are diagnostic.
 var branchCheckExemptCommands = map[string]bool{
-	"version":    true,
-	"help":       true,
-	"completion": true,
-	"doctor":     true, // Used to fix the problem
-	"install":    true, // Initial setup
-	"git-init":   true, // Git setup
+	"version":     true,
+	"help":        true,
+	"completion":  true,
+	"doctor":      true, // Used to fix the problem
+	"status-line": true, // tmux hot path; never run git freshness checks here
+	"estop":       true, // Emergency stop must always work
+	"thaw":        true, // Thaw must always work
+	"install":     true, // Initial setup
+	"git-init":    true, // Git setup
+	"upgrade":     true, // Post-install migration
+	"scheduler":   true, // Daemon hot path; scheduler handles beads internally
 }
 
 // persistentPreRun runs before every command.
 func persistentPreRun(cmd *cobra.Command, args []string) error {
 	// Check if binary was built properly (via make build, not raw go build).
-	// Raw go build produces unsigned binaries that macOS will kill.
-	if BuiltProperly == "" {
+	// Raw go build produces unsigned binaries that macOS may kill.
+	// Warning only - doesn't block execution.
+	// Skip warning when Build was set by a package manager (e.g. Homebrew sets
+	// Build to "Homebrew" via ldflags but doesn't set BuiltProperly).
+	if BuiltProperly == "" && Build == "dev" && runtime.GOOS == "darwin" {
 		fmt.Fprintln(os.Stderr, "ERROR: This binary was built with 'go build' directly.")
-		fmt.Fprintln(os.Stderr, "       Use 'make build' to create a properly signed binary.")
+		fmt.Fprintln(os.Stderr, "       macOS will SIGKILL unsigned binaries. Use 'make build' instead.")
 		if gtRoot := os.Getenv("GT_ROOT"); gtRoot != "" {
 			fmt.Fprintf(os.Stderr, "       Run from: %s\n", gtRoot)
 		}
@@ -91,30 +114,88 @@ func persistentPreRun(cmd *cobra.Command, args []string) error {
 	// Initialize CLI theme (dark/light mode support)
 	initCLITheme()
 
-	// Get the root command name being run
-	cmdName := cmd.Name()
+	// gt done can autosave and push; prove ownership before shared pre-run writes.
+	if isDoneCommand(cmd) {
+		if _, err := resolveDonePolecatWorktree(); err != nil {
+			return err
+		}
+	}
+
+	// Log command usage telemetry (fire-and-forget, excludes tap/signal)
+	logCommandUsage(cmd, args)
+
+	// Initialize session prefix registry and agent registry from town root.
+	// Try CWD detection first, then fall back to GT_TOWN_ROOT / GT_ROOT env vars.
+	// Env var fallback ensures commands invoked from outside the town directory
+	// (e.g., "gt agents menu" via a cross-socket tmux binding) still connect to
+	// the correct town socket rather than silently using the wrong server.
+	if townRoot := detectTownRootFromCwd(); townRoot != "" {
+		if err := session.InitRegistry(townRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: failed to initialize town registry: %v\n", err)
+		}
+	}
+
+	beadsExempt := isCommandOrAncestorExempt(cmd, beadsExemptCommands)
+	branchExempt := isCommandOrAncestorExempt(cmd, branchCheckExemptCommands)
 
 	// Check for stale binary (warning only, doesn't block)
-	if !beadsExemptCommands[cmdName] {
+	if !beadsExempt {
 		checkStaleBinaryWarning()
 	}
 
 	// Check town root branch (warning only, non-blocking)
-	if !branchCheckExemptCommands[cmdName] {
+	if !branchExempt {
 		warnIfTownRootOffMain()
 	}
 
+	// Touch polecat session heartbeat on every gt command (gt-qjtq: ZFC liveness fix).
+	// This is best-effort and non-blocking — the heartbeat file signals that the agent
+	// is alive and actively running gt commands. Used by isSessionProcessDead to
+	// determine liveness without PID signal probing.
+	touchPolecatHeartbeat()
+
 	// Skip beads check for exempt commands
-	if beadsExemptCommands[cmdName] {
+	if beadsExempt || isRoleCommand(cmd) {
 		return nil
 	}
 
 	// Check beads version (non-blocking - warn only)
 	if err := CheckBeadsVersion(); err != nil {
-		// Just warn, don't block - beads issues shouldn't prevent gt from running
-		fmt.Fprintf(os.Stderr, "⚠ beads check: %v\n", err)
+		fmt.Fprintf(os.Stderr, "\n%s beads (bd) version issue:\n", style.Bold.Render("⚠️  WARNING:"))
+		fmt.Fprintf(os.Stderr, "   %v\n", err)
+		fmt.Fprintf(os.Stderr, "   Run %s for details.\n\n", style.Dim.Render("gt doctor"))
 	}
 	return nil
+}
+
+func isCommandOrAncestorExempt(cmd *cobra.Command, exemptions map[string]bool) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if exemptions[c.Name()] {
+			return true
+		}
+	}
+	return false
+}
+
+// isRoleCommand returns true when the invoked command belongs to the `gt role` tree.
+// Role introspection commands are often used in scripts and tests that expect clean
+// output; beads version warnings are unrelated noise for these commands.
+func isRoleCommand(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == "role" {
+			return true
+		}
+	}
+	return false
+}
+
+func isDoneCommand(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == "done" {
+			return true
+		}
+	}
+	return false
 }
 
 // initCLITheme initializes the CLI color theme based on settings and environment.
@@ -131,6 +212,34 @@ func initCLITheme() {
 	// Initialize theme with config value (env var takes precedence inside InitTheme)
 	ui.InitTheme(configTheme)
 	ui.ApplyThemeMode()
+}
+
+// touchPolecatHeartbeat touches the session heartbeat file for polecat agents.
+// Called from persistentPreRun on every gt command. The heartbeat signals that
+// the agent process is alive and actively running gt commands. Used by
+// isSessionProcessDead to determine liveness without PID signal probing (gt-qjtq).
+//
+// This is best-effort: errors are silently ignored. Non-polecat sessions and
+// sessions without GT_SESSION are skipped silently.
+func touchPolecatHeartbeat() {
+	sessionName := os.Getenv("GT_SESSION")
+	if sessionName == "" {
+		return
+	}
+
+	// Only polecats, crew, and dogs need heartbeats — they're the ones checked
+	// by isSessionProcessDead for stale session detection.
+	role := os.Getenv("GT_ROLE")
+	if !strings.Contains(role, "polecat") && !strings.Contains(role, "crew") && !strings.Contains(role, "dog") {
+		return
+	}
+
+	townRoot := detectTownRootFromCwd()
+	if townRoot == "" {
+		return
+	}
+
+	polecat.TouchSessionHeartbeat(townRoot, sessionName)
 }
 
 // warnIfTownRootOffMain prints a warning if the town root is not on main branch.
@@ -157,7 +266,7 @@ func warnIfTownRootOffMain() {
 	}
 
 	branch := strings.TrimSpace(string(out))
-	if branch == "" || branch == "main" || branch == "master" {
+	if branch == "" || branch == "main" || branch == "master" || branch == "gt_managed" {
 		return
 	}
 
@@ -166,25 +275,6 @@ func warnIfTownRootOffMain() {
 		style.Bold.Render("⚠️  WARNING:"), branch)
 	fmt.Fprintf(os.Stderr, "   This can cause gt commands to fail. Run: %s\n\n",
 		style.Dim.Render("gt doctor --fix"))
-}
-
-// checkBeadsDependency verifies beads meets minimum version requirements.
-// Skips check for exempt commands (version, help, completion).
-// Deprecated: Use persistentPreRun instead, which calls CheckBeadsVersion.
-func checkBeadsDependency(cmd *cobra.Command, _ []string) error {
-	// Get the root command name being run
-	cmdName := cmd.Name()
-
-	// Skip check for exempt commands
-	if beadsExemptCommands[cmdName] {
-		return nil
-	}
-
-	// Check for stale binary (warning only, doesn't block)
-	checkStaleBinaryWarning()
-
-	// Check beads version
-	return CheckBeadsVersion()
 }
 
 // staleBinaryWarned tracks if we've already warned about stale binary in this session.
@@ -215,20 +305,37 @@ func checkStaleBinaryWarning() {
 		staleBinaryWarned = true
 		_ = os.Setenv("GT_STALE_WARNED", "1")
 
-		msg := fmt.Sprintf("gt binary is stale (built from %s, repo at %s)",
-			version.ShortCommit(info.BinaryCommit), version.ShortCommit(info.RepoCommit))
-		if info.CommitsBehind > 0 {
-			msg = fmt.Sprintf("gt binary is %d commits behind (built from %s, repo at %s)",
-				info.CommitsBehind, version.ShortCommit(info.BinaryCommit), version.ShortCommit(info.RepoCommit))
-		}
+		msg := info.Describe("gt binary")
 		fmt.Fprintf(os.Stderr, "%s %s\n", style.WarningPrefix, msg)
-		fmt.Fprintf(os.Stderr, "    %s Run 'make install' in gastown repo to update\n", style.ArrowPrefix)
+		if info.IsForward && info.OnMainBranch {
+			fmt.Fprintf(os.Stderr, "    %s Run 'make install' in gastown repo to update\n", style.ArrowPrefix)
+		} else {
+			fmt.Fprintf(os.Stderr, "    %s Run 'gt stale' for details; switch to a build branch before rebuilding\n", style.ArrowPrefix)
+		}
 	}
 }
 
 // Execute runs the root command and returns an exit code.
 // The caller (main) should call os.Exit with this code.
 func Execute() int {
+	if !isDoneInvocation(os.Args[1:]) {
+		ctx := context.Background()
+		provider, err := telemetry.Init(ctx, "gastown", Version)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: telemetry init: %v\n", err)
+		}
+		if provider != nil {
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = provider.Shutdown(shutdownCtx)
+			}()
+			// Set OTEL_RESOURCE_ATTRIBUTES in the process env so all bd subprocesses
+			// spawned via exec.Command inherit GT context automatically.
+			telemetry.SetProcessOTELAttrs()
+		}
+	}
+
 	if err := rootCmd.Execute(); err != nil {
 		// Check for silent exit (scripting commands that signal status via exit code)
 		if code, ok := IsSilentExit(err); ok {
@@ -238,6 +345,11 @@ func Execute() int {
 		return 1
 	}
 	return 0
+}
+
+func isDoneInvocation(args []string) bool {
+	cmd, _, err := rootCmd.Find(args)
+	return err == nil && isDoneCommand(cmd)
 }
 
 // Command group IDs - used by subcommands to organize help output
@@ -291,8 +403,22 @@ func requireSubcommand(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("requires a subcommand\n\nRun '%s --help' for usage", buildCommandPath(cmd))
 	}
-	return fmt.Errorf("unknown command %q for %q\n\nRun '%s --help' for available commands",
-		args[0], buildCommandPath(cmd), buildCommandPath(cmd))
+	unknown := args[0]
+	errMsg := fmt.Sprintf("unknown command %q for %q", unknown, buildCommandPath(cmd))
+	// Use cobra's suggestion engine (Levenshtein + SuggestFor lists)
+	if suggestions := cmd.SuggestionsFor(unknown); len(suggestions) > 0 {
+		errMsg += "\n\nDid you mean"
+		if len(suggestions) == 1 {
+			errMsg += " this?\n"
+		} else {
+			errMsg += " one of these?\n"
+		}
+		for _, s := range suggestions {
+			errMsg += fmt.Sprintf("\t%s %s\n", buildCommandPath(cmd), s)
+		}
+	}
+	errMsg += fmt.Sprintf("\nRun '%s --help' for available commands", buildCommandPath(cmd))
+	return fmt.Errorf("%s", errMsg)
 }
 
 // checkHelpFlag checks if --help or -h is the first argument and shows help if so.

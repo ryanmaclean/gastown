@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 )
 
-// Generate formulas directory from canonical source at .beads/formulas/
-//go:generate sh -c "rm -rf formulas && mkdir -p formulas && cp ../../.beads/formulas/*.formula.toml formulas/"
+// Formulas live in internal/formula/formulas/ (source of truth).
+// They are embedded into the binary and provisioned to .beads/formulas/ at install time.
 
 //go:embed formulas/*.formula.toml
 var formulasFS embed.FS
@@ -41,6 +41,63 @@ type HealthReport struct {
 	Missing   int // file was deleted
 	New       int // new formula not yet installed
 	Untracked int // file exists but not in .installed.json (safe to update)
+	Error     int // file could not be read (e.g. permission denied)
+}
+
+// ResolveFormulaContent resolves formula content using the three-tier precedence
+// defined in docs/design/formula-resolution.md: rig > town > embedded.
+//
+// Tier 1 (rig): townRoot/rigName/.beads/formulas/<name>.formula.toml
+// Tier 2 (town): townRoot/.beads/formulas/<name>.formula.toml
+// Tier 3 (embedded): compiled into the binary
+//
+// Either townRoot or rigName may be empty; those tiers are skipped.
+func ResolveFormulaContent(name, townRoot, rigName string) ([]byte, error) {
+	filename := name
+	if !hasFormulaSuffix(filename) {
+		filename = filename + ".formula.toml"
+	}
+
+	// Tier 1: rig-level (most specific)
+	if townRoot != "" && rigName != "" {
+		path := filepath.Join(townRoot, rigName, ".beads", "formulas", filename)
+		if content, err := os.ReadFile(path); err == nil {
+			return content, nil
+		}
+	}
+
+	// Tier 2: town-level
+	if townRoot != "" {
+		path := filepath.Join(townRoot, ".beads", "formulas", filename)
+		if content, err := os.ReadFile(path); err == nil {
+			return content, nil
+		}
+	}
+
+	// Tier 3: embedded (system fallback)
+	return GetEmbeddedFormulaContent(name)
+}
+
+// GetEmbeddedFormulaContent returns the raw content of an embedded formula by name.
+// The name can be with or without the .formula.toml suffix.
+// Returns the content bytes, or an error if the formula is not found.
+func GetEmbeddedFormulaContent(name string) ([]byte, error) {
+	// Normalize: ensure the filename has the correct suffix
+	filename := name
+	if !hasFormulaSuffix(filename) {
+		filename = filename + ".formula.toml"
+	}
+	content, err := formulasFS.ReadFile("formulas/" + filename)
+	if err != nil {
+		return nil, fmt.Errorf("embedded formula %q not found: %w", name, err)
+	}
+	return content, nil
+}
+
+// hasFormulaSuffix checks if a name already has a formula file suffix.
+func hasFormulaSuffix(name string) bool {
+	return len(name) > len(".formula.toml") &&
+		name[len(name)-len(".formula.toml"):] == ".formula.toml"
 }
 
 // computeHash computes SHA256 hash of data.
@@ -148,8 +205,7 @@ func ProvisionFormulas(beadsPath string) (int, error) {
 		if _, err := os.Stat(destPath); err == nil {
 			continue
 		} else if !os.IsNotExist(err) {
-			// Log unexpected errors but continue
-			continue
+			return count, fmt.Errorf("checking %s: %w", entry.Name(), err)
 		}
 
 		content, err := formulasFS.ReadFile("formulas/" + entry.Name())
@@ -216,8 +272,9 @@ func CheckFormulaHealth(beadsPath string) (*HealthReport, error) {
 				report.New++
 			}
 		} else if err != nil {
-			// Some other error reading file
+			// Some other error reading file (e.g. permission denied)
 			status.Status = "error"
+			report.Error++
 		} else {
 			status.CurrentHash = currentHash
 

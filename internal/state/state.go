@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/atomicfile"
 	"github.com/google/uuid"
 )
 
@@ -95,7 +96,7 @@ func Load() (*State, error) {
 	return &state, nil
 }
 
-// Save writes the state to disk atomically.
+// Save writes the state to disk atomically with 0600 permissions.
 func Save(s *State) error {
 	dir := StateDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -104,17 +105,7 @@ func Save(s *State) error {
 
 	s.UpdatedAt = time.Now()
 
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	// Atomic write via temp file
-	tmp := StatePath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, StatePath())
+	return atomicfile.WriteJSONWithPerm(StatePath(), s, 0600)
 }
 
 // Enable enables Gas Town globally.

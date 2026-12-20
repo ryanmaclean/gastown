@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,104 @@ import (
 
 	"github.com/steveyegge/gastown/internal/constants"
 )
+
+func installFakeBdForConfigChecks(t *testing.T, townRoot string) {
+	t.Helper()
+
+	binDir := filepath.Join(townRoot, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("mkdir fake bin: %v", err)
+	}
+
+	script := `#!/bin/sh
+set -eu
+
+target="${BEADS_DIR:-$PWD}"
+if [ -d "$target/.beads" ]; then
+  target="$target/.beads"
+fi
+
+case "$1:$2:$3" in
+  config:get:types.custom)
+    if [ -f "$target/types.custom" ]; then
+      cat "$target/types.custom"
+    else
+      exit 1
+    fi
+    ;;
+	  config:set:types.custom)
+	    printf '%s\n' "$4" > "$target/types.custom"
+	    ;;
+	  config:get:types.infra)
+	    if [ -f "$target/types.infra" ]; then
+	      cat "$target/types.infra"
+	    else
+	      exit 1
+	    fi
+	    ;;
+	  config:set:types.infra)
+	    printf '%s\n' "$4" > "$target/types.infra"
+	    ;;
+  config:get:status.custom)
+    if [ -f "$target/status.custom" ]; then
+      cat "$target/status.custom"
+    else
+      exit 1
+    fi
+    ;;
+  config:set:status.custom)
+    printf '%s\n' "$4" > "$target/status.custom"
+    ;;
+  *)
+    echo "unexpected bd invocation: $*" >&2
+    exit 1
+    ;;
+esac
+`
+
+	bdPath := filepath.Join(binDir, "bd")
+	if err := os.WriteFile(bdPath, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake bd: %v", err)
+	}
+
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", fmt.Sprintf("%s:%s", binDir, oldPath)); err != nil {
+		t.Fatalf("set PATH: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Setenv("PATH", oldPath)
+	})
+	for _, key := range []string{"BEADS_DIR", "BEADS_DB", "BEADS_DOLT_SERVER_DATABASE"} {
+		oldVal, hadVal := os.LookupEnv(key)
+		_ = os.Unsetenv(key)
+		t.Cleanup(func() {
+			if hadVal {
+				_ = os.Setenv(key, oldVal)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+}
+
+func writeConfigCheckFile(t *testing.T, beadsDir, name, value string) {
+	t.Helper()
+	if err := os.MkdirAll(beadsDir, 0755); err != nil {
+		t.Fatalf("mkdir beads dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, name), []byte(value+"\n"), 0644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+}
+
+func readConfigCheckFile(t *testing.T, beadsDir, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(beadsDir, name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return strings.TrimSpace(string(data))
+}
 
 func TestSessionHookCheck_UsesSessionStartScript(t *testing.T) {
 	check := NewSessionHookCheck()
@@ -97,9 +196,10 @@ func TestSessionHookCheck_UsesSessionStartScript(t *testing.T) {
 }
 
 func TestSessionHookCheck_Run(t *testing.T) {
-	t.Run("bare gt prime warns", func(t *testing.T) {
+	t.Run("mayor bare gt prime warns", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Settings must be at mayor/.claude/settings.json
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -118,9 +218,10 @@ func TestSessionHookCheck_Run(t *testing.T) {
 		}
 	})
 
-	t.Run("gt prime --hook passes", func(t *testing.T) {
+	t.Run("mayor gt prime --hook passes", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Settings must be at mayor/.claude/settings.json
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -139,14 +240,16 @@ func TestSessionHookCheck_Run(t *testing.T) {
 		}
 	})
 
-	t.Run("rig-level settings with --hook passes", func(t *testing.T) {
+	t.Run("witness settings with --hook passes", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
+		// Create rig structure with witness
 		rigDir := filepath.Join(tmpDir, "myrig")
-		if err := os.MkdirAll(filepath.Join(rigDir, "crew"), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Join(rigDir, "witness"), 0755); err != nil {
 			t.Fatal(err)
 		}
-		claudeDir := filepath.Join(rigDir, ".claude")
+		// Settings at witness/.claude/settings.json (parent dir, loaded via --settings)
+		claudeDir := filepath.Join(rigDir, "witness", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -161,18 +264,20 @@ func TestSessionHookCheck_Run(t *testing.T) {
 		result := check.Run(ctx)
 
 		if result.Status != StatusOK {
-			t.Errorf("expected StatusOK for rig-level settings, got %v: %v", result.Status, result.Details)
+			t.Errorf("expected StatusOK for witness settings, got %v: %v", result.Status, result.Details)
 		}
 	})
 
-	t.Run("rig-level bare gt prime warns", func(t *testing.T) {
+	t.Run("witness bare gt prime warns", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
+		// Create rig structure with witness
 		rigDir := filepath.Join(tmpDir, "myrig")
-		if err := os.MkdirAll(filepath.Join(rigDir, "polecats"), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Join(rigDir, "witness"), 0755); err != nil {
 			t.Fatal(err)
 		}
-		claudeDir := filepath.Join(rigDir, ".claude")
+		// Settings at witness/.claude/settings.json (parent dir, loaded via --settings)
+		claudeDir := filepath.Join(rigDir, "witness", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -187,13 +292,14 @@ func TestSessionHookCheck_Run(t *testing.T) {
 		result := check.Run(ctx)
 
 		if result.Status != StatusWarning {
-			t.Errorf("expected StatusWarning for rig-level bare gt prime, got %v", result.Status)
+			t.Errorf("expected StatusWarning for witness bare gt prime, got %v", result.Status)
 		}
 	})
 
 	t.Run("mixed valid and invalid hooks warns", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Settings must be at mayor/.claude/settings.json
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -231,12 +337,13 @@ func TestSessionHookCheck_Run(t *testing.T) {
 func TestSessionHookCheck_Fix(t *testing.T) {
 	t.Run("fixes bare gt prime to gt prime --hook", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Create mayor/.claude/ directory (SessionHookCheck looks for settings.json in agent dirs)
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
 
-		// Create settings with bare gt prime
+		// Create settings.json with bare gt prime (should be gt prime --hook)
 		settings := `{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "gt prime"}]}]}}`
 		settingsPath := filepath.Join(claudeDir, "settings.json")
 		if err := os.WriteFile(settingsPath, []byte(settings), 0644); err != nil {
@@ -276,7 +383,8 @@ func TestSessionHookCheck_Fix(t *testing.T) {
 
 	t.Run("fixes multiple hooks in same file", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Create mayor/.claude/ directory (SessionHookCheck looks for settings.json in agent dirs)
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +425,8 @@ func TestSessionHookCheck_Fix(t *testing.T) {
 
 	t.Run("does not double-add --hook", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		claudeDir := filepath.Join(tmpDir, ".claude")
+		// Create mayor/.claude/ directory (SessionHookCheck looks for settings.json in agent dirs)
+		claudeDir := filepath.Join(tmpDir, "mayor", ".claude")
 		if err := os.MkdirAll(claudeDir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -331,7 +440,7 @@ func TestSessionHookCheck_Fix(t *testing.T) {
 		check := NewSessionHookCheck()
 		ctx := &CheckContext{TownRoot: tmpDir}
 
-		// Should already be OK
+		// Should already be OK (already has --hook)
 		result := check.Run(ctx)
 		if result.Status != StatusOK {
 			t.Errorf("expected StatusOK for already-fixed file, got %v", result.Status)
@@ -395,6 +504,11 @@ func TestParseConfigOutput(t *testing.T) {
 			input: "note: lowercase should not match\n",
 			want:  "note: lowercase should not match",
 		},
+		{
+			name:  "not set message filtered",
+			input: "status.custom (not set)\n",
+			want:  "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -438,5 +552,214 @@ func TestCustomTypesCheck_ParsesOutputWithNotePrefix(t *testing.T) {
 
 	if len(missing) > 0 {
 		t.Errorf("After parsing, missing types: %v", missing)
+	}
+}
+
+func TestCustomStatusesCheck_ParsesOutputWithNotePrefix(t *testing.T) {
+	// Verify that CustomStatusesCheck correctly handles bd output with "Note:" prefix
+	output := "Note: No git repository initialized - running without background sync\n" + constants.BeadsCustomStatuses + "\n"
+	parsed := parseConfigOutput([]byte(output))
+
+	if parsed != constants.BeadsCustomStatuses {
+		t.Errorf("parseConfigOutput failed to filter Note: prefix\ngot: %q\nwant: %q", parsed, constants.BeadsCustomStatuses)
+	}
+
+	// Verify all required statuses are found
+	configuredSet := make(map[string]bool)
+	for _, s := range strings.Split(parsed, ",") {
+		configuredSet[strings.TrimSpace(s)] = true
+	}
+
+	var missing []string
+	for _, required := range constants.BeadsCustomStatusesList() {
+		if !configuredSet[required] {
+			missing = append(missing, required)
+		}
+	}
+
+	if len(missing) > 0 {
+		t.Errorf("After parsing, missing statuses: %v", missing)
+	}
+}
+
+func TestCustomTypesCheck_UsesRigScopedBeadsDir(t *testing.T) {
+	townRoot := t.TempDir()
+	rigDir := filepath.Join(townRoot, "gastown")
+	townBeadsDir := filepath.Join(townRoot, ".beads")
+	rigBeadsDir := filepath.Join(rigDir, ".beads")
+
+	writeConfigCheckFile(t, townBeadsDir, "types.custom", constants.BeadsCustomTypes)
+	writeConfigCheckFile(t, rigBeadsDir, "types.custom", "agent,role")
+	installFakeBdForConfigChecks(t, townRoot)
+
+	check := NewCustomTypesCheck()
+	ctx := &CheckContext{TownRoot: townRoot, RigName: "gastown"}
+
+	result := check.Run(ctx)
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning, got %v (%v)", result.Status, result.Details)
+	}
+	if check.targetBeadsDir != rigBeadsDir {
+		t.Fatalf("Run cached %q, want %q", check.targetBeadsDir, rigBeadsDir)
+	}
+
+	if err := check.Fix(ctx); err != nil {
+		t.Fatalf("Fix failed: %v", err)
+	}
+
+	gotTypes := strings.Split(readConfigCheckFile(t, rigBeadsDir, "types.custom"), ",")
+	wantTypes := make(map[string]struct{})
+	for _, item := range constants.BeadsCustomTypesList() {
+		wantTypes[item] = struct{}{}
+	}
+	for _, item := range gotTypes {
+		delete(wantTypes, item)
+	}
+	if len(wantTypes) != 0 {
+		t.Fatalf("rig types.custom missing expected entries after fix: %v (got %q)", wantTypes, strings.Join(gotTypes, ","))
+	}
+	if got := readConfigCheckFile(t, townBeadsDir, "types.custom"); got != constants.BeadsCustomTypes {
+		t.Fatalf("town types.custom changed unexpectedly: %q", got)
+	}
+	if got := readConfigCheckFile(t, rigBeadsDir, "types.infra"); got != constants.BeadsInfraTypes {
+		t.Fatalf("rig types.infra = %q, want %q", got, constants.BeadsInfraTypes)
+	}
+
+	result = check.Run(ctx)
+	if result.Status != StatusOK {
+		t.Fatalf("expected StatusOK after fix, got %v (%v)", result.Status, result.Details)
+	}
+}
+
+func TestCustomTypesCheck_FixPreservesExistingRigTypes(t *testing.T) {
+	townRoot := t.TempDir()
+	rigDir := filepath.Join(townRoot, "gastown")
+	townBeadsDir := filepath.Join(townRoot, ".beads")
+	rigBeadsDir := filepath.Join(rigDir, ".beads")
+
+	writeConfigCheckFile(t, townBeadsDir, "types.custom", constants.BeadsCustomTypes)
+	writeConfigCheckFile(t, rigBeadsDir, "types.custom", "agent,role,external")
+	installFakeBdForConfigChecks(t, townRoot)
+
+	check := NewCustomTypesCheck()
+	ctx := &CheckContext{TownRoot: townRoot, RigName: "gastown"}
+
+	result := check.Run(ctx)
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning, got %v (%v)", result.Status, result.Details)
+	}
+
+	if err := check.Fix(ctx); err != nil {
+		t.Fatalf("Fix failed: %v", err)
+	}
+
+	got := strings.Split(readConfigCheckFile(t, rigBeadsDir, "types.custom"), ",")
+	wantSet := make(map[string]struct{})
+	for _, item := range append(constants.BeadsCustomTypesList(), "external") {
+		wantSet[item] = struct{}{}
+	}
+	for _, item := range got {
+		delete(wantSet, item)
+	}
+	if len(wantSet) != 0 {
+		t.Fatalf("rig types.custom missing expected entries after fix: %v (got %q)", wantSet, strings.Join(got, ","))
+	}
+	if got := readConfigCheckFile(t, rigBeadsDir, "types.infra"); got != constants.BeadsInfraTypes {
+		t.Fatalf("rig types.infra = %q, want %q", got, constants.BeadsInfraTypes)
+	}
+}
+
+func TestCustomTypesCheck_FixesStaleInfraTypes(t *testing.T) {
+	townRoot := t.TempDir()
+	rigDir := filepath.Join(townRoot, "gastown")
+	rigBeadsDir := filepath.Join(rigDir, ".beads")
+
+	writeConfigCheckFile(t, rigBeadsDir, "types.custom", constants.BeadsCustomTypes)
+	writeConfigCheckFile(t, rigBeadsDir, "types.infra", "agent,role,rig,message")
+	installFakeBdForConfigChecks(t, townRoot)
+
+	check := NewCustomTypesCheck()
+	ctx := &CheckContext{TownRoot: townRoot, RigName: "gastown"}
+
+	result := check.Run(ctx)
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning, got %v (%v)", result.Status, result.Details)
+	}
+	if !strings.Contains(strings.Join(result.Details, "\n"), "rig must not be an infra type") {
+		t.Fatalf("expected rig infra warning, got %v", result.Details)
+	}
+
+	if err := check.Fix(ctx); err != nil {
+		t.Fatalf("Fix failed: %v", err)
+	}
+	if got := readConfigCheckFile(t, rigBeadsDir, "types.infra"); got != constants.BeadsInfraTypes {
+		t.Fatalf("rig types.infra = %q, want %q", got, constants.BeadsInfraTypes)
+	}
+
+	result = check.Run(ctx)
+	if result.Status != StatusOK {
+		t.Fatalf("expected StatusOK after fix, got %v (%v)", result.Status, result.Details)
+	}
+}
+
+func TestCustomTypesCheck_FixesMissingInfraTypes(t *testing.T) {
+	townRoot := t.TempDir()
+	rigDir := filepath.Join(townRoot, "gastown")
+	rigBeadsDir := filepath.Join(rigDir, ".beads")
+
+	writeConfigCheckFile(t, rigBeadsDir, "types.custom", constants.BeadsCustomTypes)
+	installFakeBdForConfigChecks(t, townRoot)
+
+	check := NewCustomTypesCheck()
+	ctx := &CheckContext{TownRoot: townRoot, RigName: "gastown"}
+
+	result := check.Run(ctx)
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning, got %v (%v)", result.Status, result.Details)
+	}
+
+	if err := check.Fix(ctx); err != nil {
+		t.Fatalf("Fix failed: %v", err)
+	}
+	if got := readConfigCheckFile(t, rigBeadsDir, "types.infra"); got != constants.BeadsInfraTypes {
+		t.Fatalf("rig types.infra = %q, want %q", got, constants.BeadsInfraTypes)
+	}
+}
+
+func TestCustomStatusesCheck_UsesRigScopedBeadsDir(t *testing.T) {
+	townRoot := t.TempDir()
+	rigDir := filepath.Join(townRoot, "gastown")
+	townBeadsDir := filepath.Join(townRoot, ".beads")
+	rigBeadsDir := filepath.Join(rigDir, ".beads")
+
+	writeConfigCheckFile(t, townBeadsDir, "status.custom", constants.BeadsCustomStatuses)
+	writeConfigCheckFile(t, rigBeadsDir, "status.custom", "queued")
+	installFakeBdForConfigChecks(t, townRoot)
+
+	check := NewCustomStatusesCheck()
+	ctx := &CheckContext{TownRoot: townRoot, RigName: "gastown"}
+
+	result := check.Run(ctx)
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning, got %v (%v)", result.Status, result.Details)
+	}
+	if check.targetBeadsDir != rigBeadsDir {
+		t.Fatalf("Run cached %q, want %q", check.targetBeadsDir, rigBeadsDir)
+	}
+
+	if err := check.Fix(ctx); err != nil {
+		t.Fatalf("Fix failed: %v", err)
+	}
+
+	if got := readConfigCheckFile(t, rigBeadsDir, "status.custom"); got != "queued,"+constants.BeadsCustomStatuses {
+		t.Fatalf("rig status.custom = %q", got)
+	}
+	if got := readConfigCheckFile(t, townBeadsDir, "status.custom"); got != constants.BeadsCustomStatuses {
+		t.Fatalf("town status.custom changed unexpectedly: %q", got)
+	}
+
+	result = check.Run(ctx)
+	if result.Status != StatusOK {
+		t.Fatalf("expected StatusOK after fix, got %v (%v)", result.Status, result.Details)
 	}
 }
