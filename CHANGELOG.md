@@ -7,6 +7,1047 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Dolt 2.6.0 is now the minimum supported version** (was 2.0.7). `gt install`
+  (with beads) and `gt doctor` refuse an older `dolt` binary, naming the
+  installed version, the required 2.6.0, and how to upgrade
+  (`brew upgrade dolt`, or reinstall from
+  https://github.com/dolthub/dolt#installation). The hosted and per-project
+  Dolt servers run 2.6.0, whose storage older Dolt releases may not read, so
+  mixing binaries on a shared `.dolt-data` store is unsafe. Dolt 2.6.0 also
+  changed `dolt merge` to walk the full commit graph: a long-lived branch that
+  merged more than once can now report a conflict that 2.5.x resolved silently
+  by taking the newer change (`gt wl sync` / `gt wl show` run `dolt merge`).
+
+## [1.2.1] - 2026-06-06
+
+### Fixed
+
+- **Shell integration no longer nags in arbitrary shells** — the
+  `gt install --shell` hook prompted `Add '<repo>' to Gas Town? [y/N/never]` in
+  any git repo that wasn't a known rig, and on bash it re-prompted before
+  *every* command (not just on `cd`). An interrupted prompt (Ctrl-C) never
+  recorded the answer and could loop indefinitely across restored terminal
+  sessions. The add-offer is now **opt-in** (set `GASTOWN_OFFER_ADD=1`); by
+  default the hook stays silent and only exports `GT_TOWN_ROOT`/`GT_RIG` inside
+  known rigs. bash now offers only on a real directory change, and the repo is
+  recorded before the prompt so an interrupted read can't loop.
+- **`bd create` repo aliases route canonically** (gh#4180).
+- **Mail reply-to is inferred from the inbox** so reply-reminders clear
+  correctly (gt-zzob).
+- **`gt doctor` rig-config-sync accepts prefix-named Dolt databases** (gt-5hd2).
+
+### Changed
+
+- Clarified Gas Town HQ beads routing documentation (gh#4181).
+- Internal: added a nix flake update CI workflow.
+
+## [1.2.0] - 2026-05-27
+
+### Fixed
+
+- **Daemon crash-loop vs Claude usage limits** — Stuck-agent-dog now inspects
+  the agent's tmux pane for Claude usage-limit / rate-limit signatures before
+  killing and restarting. Detected pauses apply a fixed retry delay
+  (`PauseBackoff`, default 60s) and don't count toward the crash-loop fault
+  budget, letting `quota_dog` rotate accounts instead of burning the budget on
+  transient API limits (gh#3398, hq-j6hur.4.1).
+- **Rig init no longer creates duplicate Dolt databases** — `gt rig add` was
+  leaving an orphan database matching the beads prefix (e.g. `ma` for prefix
+  `ma`) alongside the canonical rig database (e.g. `mobile_apps`), because the
+  cleanup code only knew the legacy `beads_<prefix>` naming used by bd < 0.62.
+  Beads written from the rig could land in the orphan while the mayor read
+  from the canonical DB — a silent data split. Cleanup now removes both
+  naming forms and `AddRig` fails loudly if an orphan persists (gh#3562,
+  hq-j6hur.4.2).
+- **Stale hooked mail beads** — `sendHandoffMail()` now closes any `gt:message` beads left in `status=hooked` from previous sessions before creating a new handoff bead, preventing indefinite accumulation across sessions (#3859).
+
+## [1.1.0] - 2026-05-06
+
+### Added
+
+- **Convoy completion + cross-rig dep notifications** — Convoy completion and
+  cross-rig dependency resolution now fire notifications, surfacing milestone
+  events without polling (#3838, gt-wfs-55hsg).
+
+### Fixed
+
+- **Scheduler guards** — `scheduleBead` now skips closed and tombstone beads,
+  preventing wasted dispatch attempts and "no such bead" errors (hq-ki2,
+  #3840). Mirrors the existing `runSling` / `executeSling` guards.
+- **Mail inbox Dolt churn** — Reduced repeated Dolt commits on inbox reads
+  (gt-05ld, #3830).
+- **Polish** — Rename `DeliveryAckLabelSequenceIdempotent` to clarify intent
+  (gt-ekuh).
+- **`jsonl_git_backup` plugin** — Forward `USER`, `LOGNAME`, and `HOME` env to
+  git children so the plugin can run under uid-501 wrapper contexts (gt-zt1w).
+- **Resilience under Dolt memory pressure** — Subprocess timeout and parallel
+  rig scan so `gt status` and related commands degrade gracefully when Dolt is
+  under load instead of hanging.
+- **`bd` 1.0+ compatibility** — `bd init --prefix <X>` now persists the prefix
+  directly (previously relied on the removed `bd config set issue_prefix` call).
+- **Cross-rig mail delivery** — Delivery acks routed via bd prefix routing;
+  Create routes via BEADS_DIR instead of `--repo` to prevent pthread deadlock;
+  zero-copy fix for routed writes.
+- **Daemon hardening** — Filter messaging beads, guard cross-rig prefix, fail
+  prime fast on bad state. `hasAssignedOpenWork` checked via `--repo` (gt-fcw)
+  and before reaping working-bead-lookup-failed polecats. Legacy flat polecat
+  layout supported with regression coverage.
+- **Polecat / sling lifecycle** — Auto-burn orphan molecules from beads stuck
+  in hooked-with-no-assignee (gh-3697); use `IsAgentAlive` in `Start` zombie
+  check (hq-k1ot); accept dog pool targets in deferred mode (aa-4yf2);
+  CLOSED bead treated as terminal in `check-recovery` (aa-55d8); zombie-scan
+  skips restart if polecat branch already merged (aa-apw); persist convoy
+  fields for single-bead dispatch.
+- **Convoy** — `bdListChildren` falls back to deps table when the primary path
+  is unavailable (#3700); cross-rig wave staging regression test (hq-mtc).
+- **Doctor** — Role-aware Stop hook check for polecats (#3648); detect and
+  recover corrupt `.repo.git` bare repos (gt-61twf).
+- **Install / dolt** — Fail fast when Dolt is unavailable during install;
+  clamp Dolt idle session `wait_timeout` to prevent connection exhaustion
+  (gh-3623); switch remaining DDL call sites to server connection (#3641);
+  atomic `settings.json` write to prevent concurrent-spawn corruption (gh-3500).
+- **Hooks / agent config** — Pass agent `Args` to `ResolveProcessNames` at all
+  call sites; resolve agent process names through wrapper commands; preserve
+  built-in opencode preset fields in overrides; sync opencode hooks in nested
+  polecat worktrees (gt-hii); reject non-bead args before `bd show` (#3701).
+- **Done / safety nets** — Auto-pop orphaned stashes in gt-pvx safety net;
+  auto-save uncommitted implementation work (gt-pvx safety net); honor
+  explicit target in done contamination check (gt-nmt); verify pushed commits
+  before bead closure.
+- **Mail / archive** — Tolerate GC'd bead IDs in archive and `archive --stale`
+  (aa-6hv); clear satisfied mail reply reminders (gt-niu2); isolate
+  `NotifyMergeOutcome` tests from production mail.
+- **Plugin runner** — Explicit `gate=manual` skip in `dispatchPlugins`
+  (hq-suin); dispatcher skips idle dogs with leaked tmux sessions (gt-o24);
+  `stuck-agent-dog` uses `gt hook show` to inspect other agents' hooks.
+- **Test infrastructure** — Don't skip non-Dolt daemon tests when Docker is
+  unavailable (gt-kw4449); enforce standalone formula singleton at sling
+  boundary (gt-3kir); `gt prime` renders formula steps for both town- and
+  rig-level formulas; nightly integration test failures fixed for wl-commons
+  (closes antns1/fergus#336).
+- **Lint** — Correct British spellings to American English; `gt status` no
+  longer hangs in `bd` probe.
+- **Plugin portability** — `dolt-archive` and `dolt-backup` no longer rely on
+  the bash 4 `mapfile` builtin, restoring production DB discovery on macOS
+  systems where `/bin/bash` (3.2.57) is invoked.
+
+## [1.0.1] - 2026-04-25
+
+### Fixed
+
+- **`gt dog done` closes accumulated plugin mails** — Plugin dispatch mails sent
+  by the daemon to dogs were never closed after execution, causing dog inboxes
+  to accumulate hundreds of open "Plugin: X" beads. On every UserPromptSubmit
+  hook, `gt mail check --inject` re-injected ALL open mails, ballooning agent
+  context to 60-70% and causing compaction/hook conflicts that froze the deacon.
+  `gt dog done` now archives all open "Plugin: " mails from the dog's inbox
+  before clearing work and terminating the session.
+
+## [1.0.0] - 2026-04-02
+
+### Added
+
+- **Windows platform support** — Cherry-picked Windows support: platform-specific
+  signal handling, process management, tmux descendant tracking, and estop split
+  into OS-specific files.
+- **Workflow formula type** — `gt formula run` now supports `type = "workflow"`
+  formulas with interactive step execution.
+- **Refinery PR merge strategy** — New `merge_strategy=pr` option uses `gh pr merge`
+  instead of direct push, enabling GitHub's native merge queue.
+- **`/crew-commit` skill** — Canonical crew commit workflow as a Claude skill.
+- **Rate-limit watchdog plugin** — Auto-estop on API 429 rate limit errors.
+- **`gt mail send --from` flag** — Relay/bridge use case for mail forwarding.
+- **`gt mail mark-read --all`** — Mark all inbox messages as read at once.
+- **`RequireTownEnv` test helper** — Integration test guard with documentation
+  for GH#2717.
+- **Prefix collision checking** — `gt rig add` and `gt rig adopt` now detect
+  prefix collisions before creation.
+- **Bead description in PR body** — PR body now includes bead description and
+  diff stat for richer context.
+- **Dolt commit freshness health check** — Dolt health metrics now include commit
+  freshness monitoring.
+- **Default effort level config** — `CLAUDE_CODE_EFFORT_LEVEL` configurable for
+  all agents.
+- **`gt dolt pull`** — New command for pulling Dolt remotes.
+
+### Changed
+
+- **CI: Windows smoke tests** — Replaced Windows unit tests with lighter smoke
+  tests for faster CI.
+- **Refinery requires review** — `require_review=true` now blocks merge until PR
+  has an approving review.
+- **Mayor approval for scope expansion** — Polecats must get mayor approval
+  before expanding molecule scope.
+- **Polecat PreToolUse guard** — Blocks `sudo` and system package installs in
+  polecat sessions.
+- **Patrol formulas use rig-prefixed vars** — Template variables for agent bead
+  IDs are now rig-prefixed.
+- **Polecat auto-checkout** — Sessions auto-checkout a fresh branch when started
+  on the default branch.
+- **Makefile OOM fixes** — Strip flags and codesign removal to prevent OOM kills
+  during builds.
+
+### Fixed
+
+- **SQL injection in dolt_remotes** — Escaped SQL string in remote name query
+  (security fix).
+- **ACP integration test flakiness** — Resolved CleanExit and FullLoop test
+  races.
+- **Witness zombie detection** — Distinguish bead lookup failure from
+  closed/reaped beads.
+- **Scheduler capacity counting** — Exclude idle polecats from capacity count.
+- **Nested town root detection** — `FindTownRoot` now returns outermost town
+  root for nested rigs.
+- **Convoy +Inf metadata** — Fix detection and flip-flop in convoy metadata.
+- **Carry branch builds** — Support `carry/*` branches in build infrastructure.
+- **Unsigned binary handling** — Refuse to run unsigned binary instead of just
+  warning.
+- **Shell hook shebang** — `shell-hook.sh` shebang now matches registered shell.
+- **Sling context routing** — Route sling-context wisp to target rig instead of
+  HQ.
+- **Feed timestamps** — Display feed timestamps in local timezone instead of UTC.
+- **Crew status across rigs** — `gt crew status` now shows all rigs.
+- **Polecat CLAUDE.md commit guard** — Prevent polecats from committing Gas Town
+  overlay CLAUDE.md.
+- **PR branch deletion guard** — Guard PR branch deletion and add review approval
+  check.
+- **Lint fixes** — Resolve unconvert, unparam, and misspell warnings.
+- **Git identity in worktrees** — Propagate global git identity into polecat
+  worktrees.
+- **Sparse-checkout deletions** — Ignore sparse-checkout deletions in git status.
+- **Beads config parsing** — Ignore `(not set)` in beads config output.
+- **Plugin heartbeat path** — Check `heartbeat.json` instead of legacy
+  `.deacon-heartbeat`.
+- **Dog mail race condition** — Send dog mail before session start to prevent
+  race.
+- **Polecat dashboard drops** — Use local prefix registry in dashboard
+  FetchWorkers.
+- **Dolt TCP ping fallback** — Always TCP-ping dolt port as last resort in
+  IsRunning.
+- **ENABLED_RIGS unbound variable** — Initialize array to avoid error with
+  `set -u`.
+- **Claude project dir path encoding** — Encode underscores as hyphens in
+  project directory path.
+- **Hook template PATH export** — Replace `export PATH` with `{{GT_BIN}}` in all
+  hook templates.
+
+## [0.13.0] - 2026-03-29
+
+### Added
+
+- **Directives and overlays** — New `gt prime` directive loader and overlay
+  system with CLI commands (`gt directive`, `gt overlay`), formula overlay
+  support, and doctor health check for overlay integrity.
+- **Gate bead instruction template** — Gate beads now carry structured
+  instruction templates with GitHub API client support.
+- **Merge queue step dependencies** — `gt mq submit` enforces molecule step
+  dependency ordering before submission.
+- **Convoy watch/unwatch** — `gt convoy watch` and `gt convoy unwatch` for
+  opt-in completion notifications on convoy progress.
+- **Convoy merge queue panel** — Feed view now shows merge queue status in
+  convoy panels.
+- **Patrol scan CLI** — `gt patrol scan` detects zombie and stalled polecats
+  from the command line.
+- **Checkpoint dog** — New `checkpoint_dog` auto-commits WIP changes in
+  polecat worktrees periodically.
+- **Crash recovery on startup** — `gt up` detects and recovers orphaned hooked
+  beads left by crashed sessions.
+- **Post-squash gate phase** — Refinery adds a pre-push validation gate after
+  squash merging.
+- **Refinery auto\_push config** — New `auto_push` rig setting controls whether
+  refinery pushes after merge.
+- **PR feedback patrol formula** — `mol-pr-feedback-patrol` formula for
+  automated PR review triage.
+- **Configurable tmux theming** — Window tint and `window-style` theming with
+  resolver; Mayor gets terminal-default theme.
+- **`gt changelog` command** — Generate changelogs from the CLI with tests.
+- **Wasteland stamps and pilot cohorts** — `gt wl stamp`, `gt wl stamps`
+  commands and `pilot_cohort` column for HOP pilot program.
+- **Wasteland scorekeeper** — Charsheet, scorekeeper, and stamp loop
+  integration tests.
+- **`gt wl show <work-id>`** — Structured work-item detail view with
+  auto-fetch.
+- **`gt default-agent list`** — New subcommand to list available agent presets.
+- **Disabled patrols setting** — `disabled_patrols` town config to suppress
+  patrols without editing daemon.json.
+- **Dolt failover/failback** — Multi-host Dolt setups can failover and
+  failback between primary and replica.
+- **`.no-sync` marker files** — Drop a `.no-sync` file in a database directory
+  to exclude it from sync.
+- **`/done` slash command** — Polecats can invoke `/done` with a Stop hook
+  safety net for clean lifecycle exit.
+- **Sling `--review-only` flag** — Prevent assignee from merging; report back
+  only.
+- **Copilot agent support** — GitHub Copilot CLI documented and preset updated
+  for GA release (Feb 2026).
+- **Unique polecat namepool** — Polecat names are now globally unique across
+  rigs via shared namepool with auto-assigned themes.
+- **Handoff restart prompt** — `gt handoff` now prompts the user before
+  restarting the session.
+- **Patrol effort tuning** — Idle patrol cycles now run at reduced reasoning
+  effort; configurable per-formula with `effort_idle` and `effort_active`.
+- **Longer patrol backoff** — Max backoff increased from 5m to 15m for idle
+  patrols, reducing cost by ~66% for dormant rigs.
+- **Formula/path discoverability** — Reference docs for formulas, beads CLI,
+  and Dolt injected into agent context to eliminate discovery tax.
+
+### Changed
+
+- **Beads dependency** upgraded to v0.62.0.
+- **Compactor-dog threshold** — Default compaction threshold raised from 500 to
+  2000 to reduce unnecessary compactions.
+- **Dolt startup timeout** — Scales dynamically by database count (5s per DB)
+  instead of fixed timeout.
+- **Dolt SIGTERM→SIGKILL timeout** — Increased from 5s to 30s for graceful
+  shutdown of large databases.
+- **Polecat CLAUDE.md provisioning** — Lifecycle instructions provisioned on
+  all spawn paths including worktree reuse, with `gt done` reminders injected
+  at startup and after compaction.
+- **Boot and dog cost tiers** — Boot and dog roles now tracked in the cost tier
+  system.
+- **Plugin database discovery** — Plugins auto-discover databases instead of
+  using hardcoded lists; reaper uses `DiscoverDatabases` with proper error
+  handling.
+- **Dolt `dolt_transaction_commit` disabled** — Prevents read-only commit
+  storms on busy servers.
+
+### Fixed
+
+- **Daemon beads compatibility guard** — `gt daemon run` now fail-fast checks
+  workspace beads schema compatibility before Convoy polling starts, and
+  `gt daemon start` surfaces the startup mismatch directly instead of only
+  telling operators to inspect logs.
+- **Dolt server stability** — Fixed thundering herd in `doltserver.Start()`,
+  port-squatter detection and kill on startup, `cmd.Dir` set on all CLI/SQL
+  invocations to prevent stray `.doltcfg` directories, and timing race in
+  startup sequence.
+- **Security hardening** — Bead ID suffix validation enforced, formula
+  variables use bead IDs instead of user-supplied titles, and
+  `--subject`/`--args` sanitized before tmux pane injection.
+- **Tmux reliability** — Replaced timing-based Enter delivery with
+  verification-based retry, detect and dismiss Claude Code Rewind menu during
+  nudge delivery, restored per-town socket isolation, and added flock-based
+  cross-process nudge lock to prevent interleaved delivery.
+- **Windows fixes** — Atomic counter in `generateStampID` for timer resolution,
+  pipe deadlock prevention in `prime_test`, process group test skips, and
+  multiple CI test stabilizations.
+- **Polecat lifecycle** — Skip crash/zombie alerts for done/nuked polecats,
+  use `IsIdle` instead of `IsAtPrompt` for startup nudge verify, clean dirty
+  worktree before reuse, kill session unconditionally when reusing idle
+  polecats, and wire operational config into startup nudge loop.
+- **Refinery fixes** — Use commit SHA instead of branch name for MR dedup,
+  supersede MR on same-branch re-submission, check `no_merge` flag before
+  merging, close task beads after successful merge, wait for CI in PR mode,
+  and filter MR listings by rig to prevent cross-rig contamination.
+- **Convoy fixes** — Use Unix epoch instead of zero time for initial event poll,
+  stranded scan checks completion status, create legs in target rig beads,
+  and cross-rig dependency routing uses town root.
+- **Cross-town safety** — Prevent orphan cleanup from killing agents on other
+  towns' sockets, distinguish sibling Gas Town instances from test zombies.
+- **Dog and daemon** — Clear agent identity env vars at startup, prevent
+  duplicate Mayor spawns during `gt up`, auto-clear hung dogs and orphan
+  sessions, include dogs in startup retry loop, prevent daemon restart during
+  `gt down`, and respect global default agent for dog spawns.
+- **Doctor improvements** — Avoid slow `filepath.Walk` on Docker bind mounts,
+  stale `sql-server.info` detection, hooks-sync check detects stale Gemini
+  settings, route misclassified wisp fixes by workdir, and repair relocated
+  worktree gitdir paths.
+- **Mail and communication** — Drain crashed polecat notifications, prefer
+  `GT_TOWN_ROOT` env var for town root detection, fall back to explicit agent
+  workspaces for mail delivery.
+- **Dolt plugins** — `dolt-archive` uses `while-read` loops for bash 3.2
+  compatibility (macOS), `dolt-backup` uses `$HOME/gt` as `GT_ROOT` fallback,
+  named Docker volume prevents journal corruption on macOS, and `grep -v`
+  exit code handled under `pipefail`.
+- **Formula and molecule** — Cap backoff before overflow in `await-event` and
+  `await-signal`, inject `merge_strategy` from rig settings into formula vars,
+  propagate `base_branch` to MR target in `gt done` and `gt mq submit`.
+- **Sling** — Serialize concurrent hook writes with per-assignee flock,
+  `--dry-run` detects tmux session collision before spawn, guard `sha[:8]`
+  slice against short hashes.
+- **Config and identity** — Dog sessions inherit env vars from base agent, custom
+  agents inherit Session/Tmux from preset, `CLAUDE_CONFIG_DIR` respected in
+  `gt costs`, rig prefix pattern refresh when stale, propagate
+  `BEADS_DOLT_SERVER_HOST` to subprocesses, and repair PROJECT IDENTITY
+  MISMATCH after crash.
+- **Guard and compliance** — Block polecats from pushing directly to main.
+- **Misc** — `formatPeriod` returns "Week of" on Mondays instead of "Today",
+  sync `agent_state` between column and description on transitions, validate
+  git URL before crew clone, `--flat` flag on all `bd list --json` calls to
+  guarantee JSON output, `gt upgrade` repairs missing identity beads, and
+  `CLAUDE.local.md` added to gitignore patterns.
+
+### Removed
+
+- **Session-hygiene plugin** — Removed entirely after causing repeated crew
+  session kills.
+- **`--no-history` flag** — Removed from identity bead creation in favor of
+  proper ephemeral bead support.
+- **Hardcoded database lists** — Reaper and plugin database discovery replaced
+  with dynamic `DiscoverDatabases`.
+- **Legacy `gt` database** — Removed from reaper fallback list.
+
+## [0.12.1] - 2026-03-15
+
+### Added
+
+- **Agent Client Protocol (ACP)** — New protocol for structured agent
+  communication with propulsion trigger detection and output suppression.
+- **gt mountain** — Stage, label, and launch epic work in one command.
+- **gt assign** — One-shot bead creation + hook for direct agent assignment.
+- **Convoy --from-epic** — `gt convoy create --from-epic` stages epic children
+  into convoy waves with automatic validation bead.
+- **Typed memories** — `gt remember --type feedback/project/user/reference` for
+  categorized agent memory storage.
+- **Repo-sourced rig settings** — `.gastown/settings.json` in repos auto-configures
+  rig behavior (test gates, merge strategy).
+- **exec-wrapper plugin type** — Plugins can now wrap agent execution.
+- **Prior attempt context** — Polecats receive context from previous failed
+  attempts when re-dispatched.
+- **Spider Protocol** — Fraud detection for Wasteland stamp system.
+
+### Changed
+
+- **Reaper plugin receipt cleanup** — Plugin run receipts now fast-tracked for
+  closure (1h) instead of waiting for 7-day stale issue AutoClose.
+- **Dog dispatch handler** — Daemon lifecycle defaults include handler for
+  direct dog dispatch.
+- **Formula v2** — mol-idea-to-plan with iterative review rounds and inline
+  eval/smoke-test bead creation.
+
+### Fixed
+
+- **Idle patrol CPU burn** — Patrol agents no longer burn CPU/tokens in handoff
+  restart loops.
+- **Compactor-dog false positives** — Fixed concurrent write detection and hash
+  validation for Dolt base32 format.
+- **Dolt server stability** — Fixed stale socket cleanup, server ownership
+  detection, rogue process race on restart, idle-monitor orphans on `gt down`.
+- **Cross-rig wisp contamination** — MQ list filtered by rig to prevent leaks.
+- **Polecat lifecycle** — Fixed idle reuse with live sessions, CRASHED_POLECAT
+  alerts for closed beads, spawn storm dedup.
+- **Session prefix parsing** — Fixed hq- prefix collision and rig-level fallback.
+- **Unicode handling** — Fixed parse errors in `gt compact`.
+- **Non-Claude agent support** — Liveness env vars, idle-wait instructions, and
+  nudge startup prompts for Gemini/Codex runtimes.
+- **Test isolation** — 5 tests isolated from live Dolt server; sleep sessions
+  used in cleanup tests to avoid .zshrc interference.
+- **Witness completion notifications** — Mayor now notified on polecat completion.
+- **Shell quoting** — Agent args properly quoted, model flags respected.
+- **Exponential backoff** — Convoy event poller backs off on Dolt errors.
+- **Docker** — Added tini for zombie process reaping in containers.
+
+## [0.12.0] - 2026-03-11
+
+### Added
+
+- **Event-driven polecat lifecycle** — Polecats now use FIX_NEEDED feedback loop
+  with awaiting_verdict state, replacing polling-based lifecycle (gt-k0h).
+- **Cross-database convoy resolution** — CLI-side dep resolution for multi-rig
+  towns where bd SQL JOINs fail across databases (GH#2624, GH#2625).
+- **Plugin sync** — `gt plugin sync` auto-deploys plugins after build (hq-o9gna).
+- **Compactor dog** — Executable `run.sh` for Dolt database compaction with
+  DoltHub remote sync, validation, and dry-run support.
+- **GitHub sheriff v2** — Single API call PR categorization with structured output.
+- **Mail reply reminders** — Deferred nudge delivery for unanswered mail.
+- **Git hygiene dog** — Automated repo cleanup plugin (gt-cdm).
+- **Crew agent assignment** — Town-level `crew_agents` config for per-crew
+  agent runtime selection.
+- **Partial clones** — `gt rig add` supports `--reference` for submodule init
+  and sparse checkout.
+- **Formula composition** — `extends` and `compose/expand` support for formulas.
+- **Background nudge poller** — Queue-based nudge delivery for non-Claude agents.
+- **Review command** — `/review` with A-F grading and refinery integration (#2636).
+- **Escalation channels** — Email, Slack, SMS, and log notification channels.
+- **Pressure checks** — Opt-in CPU/memory pressure gating before agent spawns.
+- **MVGT integration guide** — Comprehensive Wasteland federation guide for
+  non-Gas-Town systems.
+- **Crew specialization design** — Capability-based dispatch design doc.
+
+### Changed
+
+- **Refinery merge strategy** — Configurable direct vs PR mode (gt-fln).
+- **Polecat lifecycle patrol** — Redesigned formula for event-driven model.
+- **Session hygiene** — Converted from plugin.md to deterministic `run.sh`.
+- **DND auto-reset** — Muted mode auto-resets on `gt up`.
+- **Nudge degradation** — Wait-idle gracefully degrades to queue for agents
+  without prompt detection.
+
+### Fixed
+
+- **Install bootstrap** — `gt install` now waits for MySQL readiness and always
+  passes `--server-port` to `bd init` (GH#2572, GH#2573).
+- **Rig add database creation** — `InitRig` runs CREATE DATABASE on live server
+  before schema migration.
+- **Boot triage loop** — Removed ZFC-violating decision engine that consumed
+  unbounded tokens on failed installs.
+- **Polecat spawn storm** — Two-layer circuit breaker caps respawns and total
+  active polecats (clown show #22).
+- **Standing-order beads** — Protected from AutoClose reaper and polecat
+  removal status reset.
+- **Tmux socket split-brain** — Prevented nudge failures from socket mismatch
+  (GH#2442).
+- **Reaper Sprintf bugs** — Fixed format string issues and missing schema guard
+  (GH#2469).
+- **bd JSON corruption** — Strip bd stdout warnings before JSON parsing.
+- **Remote branch deletion** — Restricted to polecat branches only (GH#2669).
+- **EnsureAllMetadata** — Uses rig name and correct DB prefix (GH#2668).
+- **Ephemeral beads** — Auto-purge closed ephemeral beads on session end.
+- **MR back-link** — Source issue linked to MR bead on creation.
+- **Convoy routing** — Town root and BEADS_DIR properly stripped for bd
+  subprocess calls.
+- **CI stability** — Resolved lint warnings (unparam, misspell) and 5 test
+  failures on main.
+
+## [0.11.0] - 2026-03-05
+
+### Added
+
+- **Docker support** — docker-compose and Dockerfile for containerized deployment.
+- **Cursor hooks** — Polecat agent integration for Cursor IDE sessions.
+- **Context-budget guard** — External script to prevent context window overflow (#2008).
+- **Cascade close** — `bd close --cascade` closes parent and all children with cycle
+  guard and depth limit (#998).
+- **Schema evolution** — `gt wl sync` supports Wasteland schema changes (gp-c7e).
+- **Dashboard enrichment** — Convoy panel shows progress %, ready/active counts,
+  and assignees.
+- **Polecat slot env** — `POLECAT_SLOT` environment variable for test isolation (#954).
+
+### Changed
+
+- **Beads dependency** upgraded from v0.57.0 to v0.59.0.
+- **Hook installers consolidated** — Per-agent hook installer packages replaced with
+  generic declarative system (gt-071h).
+- **Agent preset registry** — Hardcoded `isKnownAgent` switch replaced with
+  `config.IsKnownPreset` (gt-7r3c).
+- **Reaper TTLs shortened** — Auto-close 7d, purge 3d (previously longer).
+- **`CreateOptions.Type` deprecated** in favor of Labels.
+
+### Removed
+
+- **`gt swarm` command** — Deprecated command and `internal/swarm` package removed (#1170).
+- **Beads Classic legacy code** — Remaining SQLite/JSONL/sync code paths removed.
+- **Vestigial `sync.mode` plumbing** — Dead config removed.
+
+### Fixed
+
+- **Serial killer bug** — Removed hung session detection that was killing healthy
+  witnesses and refineries (f3d47a96). Stuck agent detection moved to Dog plugin
+  (5a5deaac).
+- **Sling race condition** — Hook write visibility ensured before polecat startup
+  (GH#2389).
+- **Refinery** — PostMerge now uses `ForceCloseWithReason` for source issue (GH#2321).
+- **Crew mail prefix** — Regression test added for crew mail send prefix mismatch
+  (gt-brip).
+- **bd JSON guard** — Non-JSON output from bd v0.58.0 handled in remaining parsers
+  (gt-ac0i).
+- **CI release guards** — Blocks `go.mod` replace directives in releases (gt-qex2).
+- **go vet** — Pre-existing failures on main resolved (gt-77xe).
+- **Branch contamination** — Preflight check added to `gt done` (#2220).
+- **Polecat nuke** — Uses `ClonePath` for best-effort push (hq-9pcb0).
+- **Polecat state** — JSON list state reconciled with session liveness.
+- **Convoy** — External tracked IDs resolved during launch collection.
+- **`gt done`** — Correct rig used when Claude Code resets shell cwd. Tolerates
+  Gas Town runtime artifacts in worktrees (#2382).
+- **Dolt server** — Server-side timeouts prevent CLOSE_WAIT accumulation (#2287).
+- **Daemon** — 5-minute grace period before auto-closing empty convoys (GH#2303).
+- **Sling TTL** — Prevents permanent scheduling blocks (GH#2279).
+- **Tmux** — Refresh cycle bindings when prefix pattern is stale (#2300).
+- **Patrol** — Cap stale cleanup and break early on active patrol found (#2285).
+- **Reaper** — Correct database name; O(n*m) correlated EXISTS replaced with LEFT
+  JOIN anti-pattern.
+- **Hook show** — Normalized targets; prefer hooked bead over stale agent hook.
+- **Tmux socket** — Derived from town name instead of defaulting to "default".
+- **Gitignore** — Broadened patterns for Cursor runtime artifacts and Gas Town
+  infrastructure directories.
+- **Rig remove** — Shows actionable guidance for orphaned rig directories.
+- **CI** — Lint errors, Windows test failures, proxy log truncation fixed.
+- **Mayor clone** — Reuses bare repo as reference for faster cloning (#1059).
+- **Prefix registry** — Reloaded on heartbeat to prevent ghost sessions (#2338).
+- **Dog molecule** — JSON parsing fix for `bd show --children` output.
+- **`--allow-stale`** — Made conditional on bd version support.
+
+## [0.10.0] - 2026-03-03
+
+_Release contained incremental fixes between v0.9.0 and v0.10.0. See git log for details._
+
+## [0.9.0] - 2026-03-01
+
+### Added
+
+- **Batch-then-bisect merge queue** — Bors-style MQ batches MRs, runs tests on
+  the tip, and binary-bisects on failure. GatesParallel runs test + lint
+  concurrently per MR.
+- **Persistent polecats** — Polecat identity and sandbox survive across work
+  assignments. Sessions are ephemeral; identity accumulates forever. `gt done`
+  transitions to idle instead of nuking.
+- **Compactor Dog** — Daily Dolt commit history flattening via `DOLT_RESET --soft`.
+  Runs on live server, no downtime. Configurable threshold. Includes surgical
+  interactive rebase for advanced use.
+- **Doctor Dog** — Automated health monitoring patrol for Dolt server. Detects
+  zombies, orphan databases, and stale locks. Reports structured data for agent
+  decision-making (ZFC-compliant).
+- **JSONL Dog** — Spike detection and pollution firewall for JSONL backup exports.
+  Scrubs test artifacts before git commit.
+- **Wisp Reaper Dog** — Automated wisp GC with DELETE of closed wisps >7d, auto-close
+  of stale issues >30d, and mail purge >7d.
+- **Root-only wisps** — Formula steps no longer materialized as individual database
+  rows. Single root wisp per formula. Cuts ~6,000 ephemeral rows/day from Dolt.
+- **Six-stage data lifecycle** — CREATE, LIVE, CLOSE, DECAY, COMPACT, FLATTEN,
+  all automated via Dogs. `EnsureLifecycleDefaults()` auto-populates daemon.json
+  on startup.
+- **`gt maintain`** — One-command Dolt maintenance (flatten + gc).
+- **`gt vitals`** — Unified health dashboard command.
+- **`gt upgrade`** — Post-binary migration command for config propagation.
+- **`gt convoy stage`** — Stage convoys with `--title` flag and smart defaults.
+- **`gt mol await-signal`** — Alias for step-level signal awaiting.
+- **`gt daemon clear-backoff`** — Reset exponential backoff on daemon restarts.
+- **`gt mq post-merge`** — Branch cleanup after refinery merge.
+- **`gt mail drain`** — Drain inbox command.
+- **Sandbox sync** — Branch-only polecat reuse with `pool-init`.
+- **Per-worker agent selection** — `worker_agents` config for crew members.
+- **Dangerous-command guard hook** — Blocks `cp -i`, `mv -i`, `rm -i` in agent sessions.
+- **Log rotation** — Daemon and Dolt server logs now rotate with gzip compression.
+- **Did-you-mean suggestions** — Unknown subcommands suggest closest match.
+- **`gt version --verbose/--short`** — Version display options.
+- **Town-root CLAUDE.md version check** — `gt doctor` detects stale CLAUDE.md files.
+- **Lifecycle defaults doctor check** — Detects missing daemon.json patrol entries.
+
+### Changed
+
+- **OperationalConfig for config-driven thresholds (ZFC)** — Hardcoded thresholds
+  for hung sessions, stale claims, max retries, GUPP violations, and crash-loop
+  backoff are now in `operational.json`. Go code reads config; agents set values.
+- **Nudge-first communication** — Protocol messages (LIFECYCLE, WORK_DONE,
+  merge notifications) changed from permanent mail to ephemeral wisps or nudges.
+  Reduces Dolt commit volume by ~80% for patrol traffic.
+- **Default Dolt log level** changed from debug to info.
+- **Convoy IDs** shortened from 5 chars to 3.
+- **Mail purge age** reduced from 30 days to 7 days.
+- **Compactor threshold** bumped from 500 to 10,000 commits.
+- **Default max Dolt connections** bumped from 200 to 1,000.
+- **Dolt flatten runs on live server** — No maintenance window needed.
+
+### Fixed
+
+- **Mail delivery** — Fixed `--id` flag breaking all mail creation paths. Fixed
+  recipient validation to include pinned and inactive agents. Added auto-nudge
+  on mail delivery to idle agents.
+- **Witness patrol** — Stopped nuking idle polecats. Stopped auto-closing permanent
+  issues (ZFC violation). Replaced screen-scraping with structured signals for
+  stalled polecat detection.
+- **Polecat lifecycle** — Prevent sleepwalking completions with zero commits. Normalize
+  CWD to git root before beads resolution. Preserve remote branches when MR pending.
+  Close orphan step wisps before closing root molecule.
+- **Refinery** — Removed dead `findTownRoot` filesystem inference (ZFC). Removed
+  hardcoded severity/priority logic. Made stale-claim thresholds config-driven.
+  Extracted typed `ConvoyFields` accessor.
+- **Boot triage** — Removed ZFC-violating decision engine from degraded boot triage.
+- **PID detection** — Replaced PID signal probing with heartbeat-based liveness.
+  Replaced ps string matching with nonce-based PID files. Replaced per-PID pgrep
+  with single ps-based process tree scan.
+- **tmux** — Use default socket instead of per-town socket. Set `window-size=latest`
+  on detached sessions. Auto-dismiss workspace trust dialog blocking agent sessions.
+- **Convoy** — Prevent auto-close of stuck convoys. Recovery sweep after Dolt
+  reconnect. Check parked AND docked rigs in dispatch. Prevent double-spawn from
+  stale feed. Idempotent close handling.
+- **Doctor** — Fixed silent failure for agent-beads and misclassified-wisps checks.
+  Repair beads redirect targets with missing config.yaml. Handle worktree branch
+  conflicts. Skip rig dirs whose .beads symlinks to town root.
+- **Test isolation** — Migrate test infrastructure to testcontainers. Ephemeral Dolt
+  server per test suite. `BEADS_TEST_MODE=1` enforcement. Dropped 45 zombie test
+  servers (7GB RAM).
+- **Rig lifecycle** — Enforce dock/park across all startup, patrol, and sling paths.
+  Dogs correctly use plugin lookup. Formula lookup falls back to embedded for
+  non-gastown rigs.
+- **Handoff** — Deterministic git state in handoff context. Fix socket confusion
+  using caller socket. Preserve conversation context on PreCompact cycle.
+- **Windows** — Cross-compilation fixes for `syscall.Flock`, `syscall.SIGUSR2`,
+  bash-dependent tests, `GOPATH/bin` creation, batch mock caret escaping.
+- **Hardcoded strings** — Replaced ~50 hardcoded state/status string comparisons
+  with typed enums across witness, refinery, and beads packages.
+- **CI** — Fixed lint errors (errcheck, misspell) and integration test port collision.
+
+## [0.8.0] - 2026-02-23
+
+### Added
+
+#### Work Queue & Dispatch Engine
+- **`gt queue` CLI and dispatch engine** — Enqueue work items for daemon-driven dispatch
+- **`gt queue epic`** — Bulk enqueue of epic children
+- **`gt convoy queue`** — Bulk enqueue of convoy-tracked issues
+- **`gt sling --queue`** — Enqueue path for asynchronous dispatch
+- **Queue daemon heartbeat step** for reliable dispatch processing
+- **Enqueue-time validation** and enhanced metadata on queued items
+- **Config-driven capacity scheduler** with sling context beads
+
+#### Telemetry & Observability (OTEL)
+- **Full OpenTelemetry instrumentation** across gt, bd, and Claude Code
+- **VictoriaMetrics and VictoriaLogs integration** for metrics and log export
+- **Lifecycle events, duration histograms, and operation traces**
+- **Claude Code tool content and user prompt logging** via OTLP
+- **`gt.* OTEL` resource attributes**, prime context events, and session metadata
+- **Command usage telemetry** and `gt metrics` reader
+
+#### Dog Subsystem (Deacon Workers)
+- **Handler patrol** for Dog lifecycle and plugin dispatch
+- **Session-hygiene Dog plugin** for zombie tmux cleanup
+- **Idle dog reaping** — Kill stale tmux sessions and trim oversized pools
+- **Stale working dog detection** for dogs stuck with idle sessions
+- **Wisp compaction formula** for Dogs
+- **Shutdown dance molecule** — Death warrant execution state machine for Dogs
+
+#### Wisps & Ephemeral Storage
+- **Wisps table migration** for agent beads (ephemeral SQLite store)
+- **Agent bead readers updated** to query wisps table
+- **Closed wisp GC** added to patrol cycles to prevent accumulation
+
+#### Convoy & Sling Improvements
+- **`gt convoy stage` and `gt convoy launch`** commands
+- **Auto-resolve rig from bead prefixes** in batch mode
+- **Reject deferred/post-launch beads** at sling time
+- **Auto-check convoy completion** on `bd close`
+- **Deacon feed-stranded command** for auto-feeding stranded convoys
+- **Notify deacon of convoy-eligible merges** for immediate feeding
+
+#### Witness & Refinery
+- **Configurable quality gates** before merge in refinery
+- **MR queue nonempty tracking** in witness check-refinery step
+- **Bead respawn count tracking** for spawn storm detection
+- **Verify MR bead exists** before sending MERGE_READY
+- **Refinery nudges deacon** after merge to check stranded convoys
+- **Auto-close completed convoys** after merge
+
+#### Agent Providers & Runtime
+- **Pi agent provider** with unit tests
+- **Promptfoo model comparison framework** for patrol agents
+- **Cost-tier presets** for model selection
+- **Ralphcat opt-in loop mode** for multi-step workflows
+
+#### Dashboard & UX
+- **Rename Workers panel to Polecats** in dashboard
+- **Session terminal preview** in dashboard Sessions panel
+- **Mail threading** in dashboard inbox
+- **Convoy drill-down** — Expand rows to show tracked issues
+- **Date+time timestamps** instead of relative ago format
+
+#### CLI & Workflow
+- **`gt handoff --cycle`** — Full session replacement flag
+- **`gt handoff --agent`** — Explicit runtime selection
+- **`gt crew start --resume`** — Resume flag for crew sessions
+- **`gt crew at --reset`** — Branch switch opt-in with reset flag
+- **`gt deacon pending`** — AI-based spawn observation command
+- **`gt patrol step-drift`** subcommand
+- **`gt up --json`** output flag
+- **`gt migrate-bead-labels`** command
+- **Desire-path fixes** for rig settings, crew list, mail directory
+- **Idle-aware notification** in mail router with auto-nudge on send
+
+#### Infrastructure
+- **WorktreeCreate/WorktreeRemove hook event support**
+- **Remote Dolt server support** (`gt dolt`)
+- **Dolt server identity verification and restart command**
+- **Orphaned Dolt branch cleanup**
+- **Nix flake** and integration with bump-version script
+- **Boot block scraper VM deployment script**
+- **Beads-redirect-target doctor check**
+- **Unified zombie session detection** with 3-level health check
+- **Emit-event command** and nudgeRefinery event wiring
+- **`gt mol step await-event`** for channel-based event subscription
+- **Doctor check** for in_progress beads with NULL assignee
+- **PR creation guard** blocking direct pushes to steveyegge/gastown
+- **Orphan scan** for polecat worktrees with unmerged branches
+- **Wasteland CLI command suite** (`gt wl`)
+- **GitHub Sheriff Deacon plugin** for CI failure monitoring
+
+### Changed
+
+- **Removed Dolt branch-per-polecat infrastructure** — Dead code from pre-server-mode era
+- **Removed BD_BRANCH from session manager and polecat spawn** — Server mode eliminates branch isolation
+- **Removed JSONL fallback code** — Dolt is now the sole backend
+- **Removed deprecated role bead TTL layer** from compact
+- **Removed deprecated role bead lookups** that blocked witness startup
+- **Stale JSONL references** cleaned from documentation and comments
+- **Molecule squash `--no-digest`** flag to skip digest creation
+- **Dog startup honors role_agents config**
+- **Handoff restart honors role_agents config**
+
+### Fixed
+
+#### Dolt & Storage Stability
+- **Replace dolthub/dolt with nil-check fork** to fix SEGVs
+- **Prevent polecat spawns from creating orphan databases**
+- **Drop orphaned `beads_<prefix>` databases** after `bd init`
+- **Isolate Dolt integration tests** from production server
+- **Dynamic port for test Dolt server** to avoid production collision
+- **Restore BEADS_DIR stripping** in `buildRunEnv()` lost in merge
+- **Strip BD_BRANCH from wisp creation and cook steps**
+
+#### Agent & Session Management
+- **LookupEnv for GT_AGENT** to prevent tmux env contamination
+- **KillSession idempotent** + ensureMayorInfra on attach
+- **Detect non-polecat CWD** when Claude Code resets shell to mayor/rig
+- **Filter getCurrentWork by assignee** to prevent shared rig beads leaking across sessions
+- **Clean up stale molecules during polecat nuke** to unblock re-sling
+- **Set GT_PROCESS_NAMES in tmux env** for all session types
+- **Resolve agent config from --agent override** for Codex polecat startup
+- **Tell polecats to close bead explicitly** when nothing to commit
+- **Silent costs-record skip** for non-GT sessions
+
+#### Test Infrastructure
+- **Flaky TestFindActivePatrol tests** caused by bd daemon contamination
+- **Isolated patrol tests** from shared Dolt database
+- **Convoy/epic test failures** and TestValidateRecipient resolved
+- **Extract requireDoltServer** into shared testutil package
+- **gotestsum + JUnit test failure reporting** in CI
+
+#### Patrol & Boot
+- **Remove redundant Status.Running field** (ZFC compliance)
+- **Prefer gastown repo over crew rigs** in stale binary check
+- **Session-name-format doctor check** for outdated session names
+- **Handoff warn on uncommitted/unpushed work** before session cycling
+- **Helpful error for `gt mail read` with no args** instead of cobra usage
+
+## [0.7.0] - 2026-02-15
+
+### Added
+
+#### Convoy Ownership & Merge Strategies
+- **Convoy ownership model** — `--owned` flag for `gt convoy create` and `gt sling`
+- **Merge strategy selection** — `--merge` flag with `direct`, `mr`, and `local` strategies
+- **`gt convoy land`** — New command for owned convoy cleanup and completion
+- **Skip witness/refinery registration** for owned+direct convoys (faster dispatch)
+- **Ownership and merge strategy display** in `gt convoy status` and `gt convoy list`
+
+#### Agent Resilience & Lifecycle
+- **`gt done` checkpoint-based resilience** — Recovery from session death mid-completion
+- **Agent factory** — Data-driven preset registry replaces provider switch statements
+- **Gemini CLI integration** — First-class Gemini CLI as runtime adapter
+- **GitHub Copilot CLI integration** — Copilot CLI as runtime adapter
+- **Non-destructive nudge delivery** — Queue and wait-idle modes prevent message loss
+- **Auto-dismiss stalled polecat permission prompts** — Witness detects and clears stuck prompts
+- **Dead crew agent detection** — Detect dead crew agents on startup and restart them
+- **Remote hook attach** — `gt hook attach` with remote target support
+
+#### Dashboard & Web UI
+- **Rich activity timeline** — Chronological view with filtering
+- **Mobile-friendly responsive layout** — Dashboard works on small screens
+- **Toast notifications and escalation actions** — Interactive escalation UI
+- **Escape key closes expanded panels** — Keyboard navigation improvement
+
+#### Witness & Patrol
+- **JSON patrol receipts** for stale/orphan verdicts — Structured patrol output
+- **Orphaned molecule detection** — Detect and close orphaned `mol-polecat-work` molecules
+- **IN_PROGRESS beads assigned to dead polecats** — Automatic detection and recovery
+- **Deterministic stale/orphan receipt ordering** — Consistent patrol results
+
+#### Infrastructure
+- **Submodule support** — Worktree and refinery merge queue support for git submodules
+- **Merge queue `--verify` flag** — Detect orphaned/missing merge queue entries
+- **Cost digest aggregate-only payload** — Fixes Dolt column overflow
+- **Rig-specific beads prefix for tmux session names** — Better multi-rig session isolation
+- **Mayor GT_ROLE Task tool guard** — Block Task tool for Mayor via GT_ROLE check
+- **Server-side database creation** during `gt rig add` with issue_prefix setup
+
+### Changed
+
+- **Beads Classic dead code removed** — -924 lines of SQLite/JSONL/sync code eliminated
+- **Agent provider consolidated** — Data-driven preset registry replaces switch statements
+- **Session prefix renamed** — Registry-based prefixes replace hardcoded `gt-*` patterns
+- **Agent config resolution** — Moved mutex to package config for thread safety
+- **Molecule step readiness** — Delegated to `bd ready --mol` instead of custom logic
+
+### Fixed
+
+#### Reliability & Race Conditions
+- **Options cache and command concurrency** race conditions in web dashboard
+- **Feed curator** race conditions with RWMutex protection
+- **TUI convoy** concurrent access guarded with RWMutex
+- **TUI feed** concurrent access guarded with RWMutex
+- **Dolt backoff** — Thread-safe jitter using `math/rand/v2`
+- **Concurrent Start()** and feed file access protection
+- **Witness manager** race condition fix
+
+#### Agent & Session Management
+- **Nudge delivery** — Unique claim suffix prevents Windows race in concurrent Drain
+- **Signal stop hook** — Prevent infinite loop with state-based dedup
+- **Polecat zero-commit completion** blocked — Must have at least one commit
+- **Molecule step instructions** — Use `bd mol current` instead of `bd ready`
+- **Role inference** — Don't infer RoleMayor from town root cwd
+- **Boot role bead ID** — Add RoleBoot case to buildAgentBeadID and ActorString
+- **IsAgentRunning replaced with IsAgentAlive** — More accurate agent status
+- **Stale prime help text** updated with town root regression tests
+- **Sling validation** — Allow polecat/crew shorthand, validate before dispatch fork
+
+#### Convoy & Workflow
+- **Convoy lifecycle guards** — Extended to batch auto-close and synthesis paths
+- **Empty convoy handling** — Auto-close and flag in stranded detection
+- **Formalized lifecycle transition guards** for convoys
+
+#### Rig & Infrastructure
+- **Rig remove kills tmux sessions** — Clean up sessions on rig removal
+- **Rig adopt** — Init `.beads/` when no existing database found
+- **Revert shared-DB for untracked-beads rigs** — Fixes bead creation breakage
+- **Install preserves existing configs** — `town.json` and `rigs.json` kept on re-install
+- **Orphaned dolt server** detected and stopped during `gt install`
+- **Doctor dolt check** — Uses platform-appropriate mock binaries, adds dolt binary check
+- **Doctor dolt-server-reachable** reads host/port from metadata instead of hardcoding
+- **IPv6 safety** and accurate rig count in doctor
+- **Rig remove** aborts on kill failures, propagates session check errors
+- **Spurious `go build` warning** fixed for Homebrew installs
+
+#### Deacon & Dogs
+- **Deacon scoped zombie/orphan detection** to Gas Town workspace only
+- **Deacon heartbeat** surfaced in `gt deacon status`
+- **Deacon loop-or-exit** step updated with squash/create-wisp/hook cycle
+- **Dog agent beads** — Added description for mail routing
+
+#### Other Fixes
+- **Overflow polecat names** — Remove rig prefix
+- **Witness per-label `--set-labels=` pattern** — Improved tests
+- **Feed auto-disable follow** when stdout is not a TTY
+- **Mail inject** — Improved output wording and test coverage
+- **Codex config** — Replace invalid `--yolo` with `--dangerously-bypass-approvals-and-sandbox`
+- **Cross-prefix beads routing** via `runWithRouting` for slot ops
+- **Tmux `-u` flag** added to remaining client-side callsites
+- **JSON output** — Return `[]` instead of `null` for empty slices
+- **Windows CI** cut from ~13 min to ~4 min
+- **Dolt server auto-start** in `gt start`
+- 50+ additional bug fixes from community contributions
+
+## [0.6.0] - 2026-02-15
+
+### Added
+
+#### Dolt-Native Architecture
+- **Complete SQLite-to-Dolt migration** - Gas Town is now Dolt-native; all SQLite code removed
+- **`gt dolt` command** - Server management (start, stop, status, migrate, rollback, sync, init-rig)
+- **`gt install` consolidation** - Folds Dolt identity, HQ database, and server start into single command
+- **Branch-per-polecat write isolation** - Each polecat gets its own Dolt branch to prevent write conflicts
+- **Proactive Dolt health alerting** - Daemon monitors server health with dedicated 30s ticker
+- **Auto-create DoltHub repos and configure remotes** - `gt dolt sync` pushes to DoltHub
+- **Dolt remotes patrol** - Periodic push to git remotes for federation readiness
+- **Max-connections and admission control** - Prevents connection storms on Dolt server
+
+#### Dashboard & Web UI
+- **Comprehensive UX overhaul** - 13 interactive data panels with crew notifications
+- **SSE real-time updates** - Replaces 10s polling with server-sent events
+- **Interactive command palette** - Autocomplete, recent history, contextual suggestions
+- **Interactive convoy management** - Create, close, feed convoys from dashboard
+- **Interactive hook management** - View and manage hooks from dashboard
+- **Issue management actions** - Work panel detail view with sling buttons
+- **Convoy titles alongside IDs** - Better convoy identification
+
+#### Daemon & Supervision
+- **launchd/systemd supervision support** - OS-native daemon management
+- **Exponential backoff for agent restarts** - Prevents restart storms
+- **Mayor daemon supervision** - Daemon manages Mayor session lifecycle
+- **Boot watchdog** - Ephemeral dog that triages Deacon state on each daemon tick
+
+#### Molecule & Workflow System
+- **DAG visualization** (`gt mol dag`) - Visualize molecule dependency graphs
+- **Fan-out/gather pattern** - Parallel steps in patrol workflows
+- **Wisp compaction** (`gt compact`) - TTL-based wisp lifecycle management
+- **Key Record Chronicle (KRC)** - Forensic value decay model for ephemeral data
+- **Wisp promotion criteria** - Helpers for squash-to-persistent decisions
+- **Formula variable declarations** - Proper `[vars]` sections in all formulas
+
+#### Hooks Management
+- **Centralized hook management** - `gt hooks sync`, `gt hooks diff`, `gt hooks list`
+- **Per-matcher merge logic** - Fine-grained hook configuration
+- **Hook registry integration** - Hooks wired into `gt rig add` and `gt doctor`
+
+#### Agent Lifecycle
+- **Persistent polecat identity model** - Agent beads survive nuke; identity accumulates forever
+- **Auto re-dispatch recovered beads** - Deacon recovers work from dead polecats
+- **Witness resets abandoned beads** - Dead polecat detection triggers work recovery
+- **Auto-respawn hooks** - Mayor sessions survive tmux detach
+- **Signal stop handler** (`gt signal stop`) - Turn-boundary messaging for clean stops
+- **PID tracking for spawned agents** - Better process management
+
+#### Convoy System
+- **Completion notifications** - Push convoy completion to active Mayor session
+- **Auto-close empty convoys** - Empty 0/0 convoys auto-closed on create
+- **`--merge` and `--owned` flags** for `gt convoy create` and `gt sling`
+- **Safety checks on `gt convoy close`** with `--force` override
+- **Reactive convoy continuation feeding** - Observer auto-feeds convoys
+
+#### CLI Improvements
+- **`--stdin` flag** - Shell-quoting-safe message bodies for mail, nudge, handoff, escalate, sling
+- **`--auto` flag for handoff** - PreCompact auto-handoff support
+- **`gt hook clear`** - Alias for `gt unhook`
+- **`gt dog clear` and `gt warrant`** - Dog management commands
+- **`gt rig settings`** - Interactive rig settings management
+- **`--adopt` flag for `gt rig add`** - Register existing directories
+- **Enhanced `--help` text** - Long descriptions added to 30+ commands
+- **Dark mode CLI theme support** - Configurable terminal themes
+- **Agent switcher keybinding** - `C-b g` for tmux agent switching
+- **`gt prime` compact/resume detection** - Lighter post-compaction priming
+- **Command quick-reference in CLAUDE.md** - Auto-generated per role
+
+#### Community Contributions
+- **Containerized E2E tests** - Docker-based install and daemon testing
+- **Integration branch enhancements** - End-to-end integration branches across the pipeline
+- **Stale claim timeout in refinery** - Prevents stuck MRs
+- **Serialize main pushes with merge slot** - Prevents push conflicts
+- **Agent-agnostic zombie detection** - Works with any AI agent, not just Claude
+- **Configurable CLI name** (`GT_COMMAND` env var) - For custom installations
+- **Compaction reporting** - Daily digest and weekly rollup
+
+### Changed
+
+- **Dolt is the only backend** - All SQLite code removed; `--no-daemon` flag deprecated
+- **Settings moved to `settings.local.json`** - Cleaner separation from repo config
+- **`gt status --fast` optimized** - From ~5s to ~2s
+- **Refinery squash merge** - Closed MRs excluded from queue output
+- **Priority-based mail notifications** - Prevents agent derailment from low-priority mail
+- **Compaction reporting** - Automated daily digest and weekly rollup
+- **Formula template rendering** - Go text/template for convoy prompts
+- **Centralized configuration** - Hardcoded timeouts and thresholds moved to TownSettings
+
+### Fixed
+
+#### Reliability & Race Conditions
+- **flock-based locking** across molecule attach, events/feed writes, crew files, and lock acquisition
+- **TOCTOU guards** on Dolt server startup, worktree operations, cleanup actions, and FindRigBeadsDir
+- **Atomic writes** for catalog, routes, settings, and per-bead files
+- **Thread-safe NotificationManager** with mutex protection
+- **Deadlock elimination** in daemon restart backoff tests
+- **Process group termination** using verified member enumeration instead of blind PGID kill
+
+#### Security Hardening
+- **Input validation** for web dashboard handlers, group names, dog names, issue creation
+- **Path traversal prevention** in dog names, rig names, and bead operations
+- **Shell injection prevention** via session name validation and branch name sanitization
+- **Rejected flag-like titles** to prevent garbage bead creation from malformed commands
+
+#### Dolt Backend
+- **Read-only state auto-recovery** - Commands detect and recover from Dolt read-only mode
+- **Split-brain prevention** when `bd` used before Dolt server starts
+- **Exponential backoff with jitter** for Dolt retries (10 attempts)
+- **Database verification** after migration and server start
+- **Orphaned database detection and cleanup** in `.dolt-data/`
+
+#### Session & Process Management
+- **Polecat nuke improvements** - Close open MRs, verify worktree removal, handle cd'd shells
+- **Zombie detection** - tmux-alive-but-agent-dead detection, cleanup_status handling
+- **Respawn protection** - Prevents destroying unmerged MR work on respawn
+- **Nudge backoff** - Correct cap, reduced timeout, transient error retry
+- **Session name parsing** - Handles hyphenated rig names correctly
+- **NBSP normalization** - Fixes Claude Code readiness detection
+
+#### Cross-Rig Operations
+- **Beads routing fixes** - Correct prefix detection, redirect topology verification
+- **Cross-rig agent bead operations** routed to correct database
+- **Convoy tracking** - Proper external issue status refresh and stranded detection
+- **Doctor checks** continue on error in agent/rig bead fix methods
+
+#### Many more fixes
+- 200+ bug fixes from community contributions and internal development
+- See `git log v0.5.0..v0.6.0` for complete details
+
 ## [0.5.0] - 2026-01-22
 
 ### Added

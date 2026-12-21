@@ -4,65 +4,114 @@
 
 ## Overview
 
-Polecats have three distinct lifecycle layers that operate independently. Confusing
-these layers leads to "heresies" like thinking there are "idle polecats" and
-misunderstanding when recycling occurs.
+Polecats have three distinct lifecycle layers that operate independently. The
+key design principle: **clean completion retires the live polecat session**.
+The agent identity and merge evidence persist, but completed sessions do not
+return to the idle reuse pool.
 
-## The Three Operating States
+## Operating States
 
-Polecats have exactly three operating states. There is **no idle pool**.
+Polecats use these primary operating states:
 
 | State | Description | How it happens |
 |-------|-------------|----------------|
-| **Working** | Actively doing assigned work | Normal operation |
+| **Working** | Actively doing assigned work | Normal operation after `gt sling` |
+| **Idle** | Available before assignment | Spawned or explicitly prepared for work |
+| **Done** | Work completed and session retired | After `gt done` completes successfully |
 | **Stalled** | Session stopped mid-work | Interrupted, crashed, or timed out without being nudged |
-| **Zombie** | Completed work but failed to die | `gt done` failed during cleanup |
+| **Zombie** | Completed work but failed to exit | `gt done` failed during cleanup |
 
-**The key distinction:** Zombies completed their work; stalled polecats did not.
+**State cycle (happy path):**
 
-- **Stalled** = supposed to be working, but stopped. The polecat was interrupted or
-  crashed and was never nudged back to life. Work is incomplete.
-- **Zombie** = finished work, tried to exit via `gt done`, but cleanup failed. The
-  session should have shut down but didn't. Work is complete, just stuck in limbo.
+```
+         ┌──────────┐
+         │  IDLE    │──── gt sling
+         └────┬─────┘
+              v
+         ┌──────────┐
+         │ WORKING  │<──── session active, hook set
+         └────┬─────┘
+              │ gt done
+              v
+         ┌──────────┐
+         │  DONE    │──── branch/MR evidence preserved, session exits
+         └──────────┘
+```
 
-There is no "idle" state. Polecats don't wait around between tasks. When work is
-done, `gt done` shuts down the session. If you see a non-working polecat, something
-is broken.
+No idle reuse in the happy path. Polecats move: IDLE -> WORKING -> DONE.
 
-## The Self-Cleaning Polecat Model
+**Key distinctions:**
 
-**Polecats are responsible for their own cleanup.** When a polecat completes its
-work unit, it:
+- **Working** = actively executing. Session alive, hook set, doing work.
+- **Idle** = not yet assigned and safe to use.
+- **Done** = work done, session killed, waiting for cleanup/refinery outcome.
+- **Stalled** = supposed to be working, but stopped. Needs Witness intervention.
+- **Zombie** = finished work, tried to exit, but cleanup failed. Stuck in limbo.
+
+## The Retired Completion Model
+
+**Polecat identity persists after completing work, but the live session does not.**
+When a polecat finishes its assignment:
 
 1. Signals completion via `gt done`
-2. Exits its session immediately (no idle waiting)
-3. Requests its own nuke (self-delete)
+2. Pushes branch, submits MR to merge queue
+3. Clears its hook (work is done)
+4. Sets agent state to "done"
+5. Kills its own session using PID-excluding cleanup
+6. Leaves branch/MR metadata for Witness/refinery cleanup
 
-This removes dependency on the Witness/Deacon for cleanup and ensures polecats
-never sit idle. The simple model: **sandbox dies with session**.
+The next `gt sling` allocates available capacity without reusing a completed
+session that still has branch/MR or cleanup state attached.
 
-### Why Self-Cleaning?
+### Why Retire Sessions?
 
-- **No idle polecats** - There's no state where a polecat exists without work
-- **Reduced watchdog overhead** - Deacon patrols for stalled/zombie polecats, not idle ones
-- **Faster turnover** - Resources freed immediately on completion
-- **Simpler mental model** - Done means gone
+- **Preserved identity** — The polecat's agent bead, CV chain, and work history persist
+- **Simpler lifecycle** — Clean completion has one terminal session path
+- **Done means retired** — Session dies, cleanup/refinery owns remaining state
 
 ### What About Pending Merges?
 
 The Refinery owns the merge queue. Once `gt done` submits work:
 - The branch is pushed to origin
 - Work exists in the MQ, not in the polecat
-- If rebase fails, Refinery re-implements on new baseline (fresh polecat)
-- The original polecat is already gone - no sending work "back"
+- If rebase fails, Refinery creates a conflict-resolution task
+- The completed polecat is not reused while pending MR or cleanup state remains
 
 ## The Three Layers
 
+### The Problem: Three Concepts Were Conflated
+
+Early designs treated polecats as monolithic. This caused recurring issues:
+
+| Concept | Lifecycle | Old behavior |
+|---------|-----------|-----------------|
+| **Identity** | Long-lived (name, CV, ledger) | Destroyed on nuke |
+| **Sandbox** | Per-assignment (worktree, branch) | Destroyed on nuke |
+| **Session** | Ephemeral (Claude context window) | = polecat lifetime |
+
+Separating these three layers keeps completed sessions out of the idle reuse pool,
+preserves capability records (CV, completion history), and lets cleanup/refinery
+own branch and worktree state after handoff.
+
+### Layer Summary
+
 | Layer | Component | Lifecycle | Persistence |
 |-------|-----------|-----------|-------------|
-| **Session** | Claude (tmux pane) | Ephemeral | Cycles per step/handoff |
-| **Sandbox** | Git worktree | Persistent | Until nuke |
-| **Slot** | Name from pool | Persistent | Until nuke |
+| **Identity** | Agent bead, CV chain, work history | Permanent | Never dies |
+| **Sandbox** | Git worktree, branch | Per active assignment/cleanup window | Created for work, retired after cleanup |
+| **Session** | Claude (tmux pane), context window | Ephemeral per step | Cycles per step/handoff |
+
+### Identity Layer
+
+The polecat's **identity is permanent**. It includes:
+
+- Agent bead (created once, never deleted)
+- CV chain (work history accumulates across all assignments)
+- Mailbox and attribution record
+
+Identity survives all session cycles and sandbox resets. In the HOP model, this IS
+the polecat — everything else is infrastructure that comes and goes. See
+[Polecat Identity](#polecat-identity) below for details.
 
 ### Session Layer
 
@@ -82,7 +131,7 @@ Session 2: Steps 3-4 → handoff
 Session 3: Step 5 → gt done
 ```
 
-All three sessions are the **same polecat**. The sandbox and slot persist throughout.
+All three sessions are the **same polecat**. The sandbox persists throughout.
 
 ### Sandbox Layer
 
@@ -93,12 +142,33 @@ The sandbox is the **git worktree**—the polecat's working directory:
 ```
 
 This worktree:
-- Exists from `gt sling` until `gt polecat nuke`
-- Survives all session cycles
-- Contains uncommitted work, staged changes, branch state
-- Is independent of other polecat sandboxes
+- Exists while the polecat is active or awaiting cleanup
+- Survives handoff/session cycles during an assignment
+- Is not synced to main or branch-deleted by `gt done`
+- Contains uncommitted work, staged changes, branch state during active work
 
-The Witness never destroys sandboxes mid-work. Only `nuke` removes them.
+Witness/refinery cleanup owns sandbox retirement after durable handoff. Explicit
+`gt polecat nuke` remains the manual destructive path.
+
+#### Branch Preservation (After Completion)
+
+When work completes, `gt done` leaves the feature branch and MR metadata intact:
+
+```bash
+# Handled by gt done
+git push origin polecat/<name>/<issue>@<suffix>
+# Branch and metadata remain available for refinery/review/cleanup
+```
+
+When new work is slung:
+```bash
+# Create fresh branch from current main
+git checkout -b polecat/<name>/<new-issue>+<timestamp>
+# Start working
+```
+
+Completed sandboxes are not treated as reusable idle worktrees while branch,
+MR, or cleanup state remains attached.
 
 ### Slot Layer
 
@@ -113,15 +183,15 @@ The slot:
 - Determines the sandbox path (`polecats/Toast/`)
 - Maps to a tmux session (`gt-gastown-Toast`)
 - Appears in attribution (`gastown/polecats/Toast`)
-- Is released only on nuke
+- Persists until explicit nuke
 
 ## Correct Lifecycle
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                        gt sling                             │
-│  → Allocate slot from pool (Toast)                         │
-│  → Create sandbox (worktree on new branch)                 │
+│  → Find idle polecat OR allocate slot from pool (Toast)    │
+│  → Create/repair sandbox (worktree on new branch)          │
 │  → Start session (Claude in tmux)                          │
 │  → Hook molecule to polecat                                │
 └─────────────────────────────────────────────────────────────┘
@@ -140,23 +210,27 @@ The slot:
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                  gt done (self-cleaning)                    │
+│                  gt done (retired model)                     │
 │  → Push branch to origin                                   │
 │  → Submit work to merge queue (MR bead)                    │
-│  → Request self-nuke (sandbox + session cleanup)           │
-│  → Exit immediately                                        │
+│  → Set agent state to "done"                               │
+│  → Kill session                                            │
 │                                                             │
-│  Work now lives in MQ, not in polecat.                     │
-│  Polecat is GONE. No idle state.                           │
+│  Work now lives in MQ. Polecat session is retired.         │
+│  Branch/MR metadata remains for refinery and cleanup.       │
 └─────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                   Refinery: merge queue                     │
-│  → Rebase and merge to main                                │
+│  → Rebase and merge to target branch                       │
+│    (main or integration branch — see below)                │
 │  → Close the issue                                         │
-│  → If conflict: spawn FRESH polecat to re-implement        │
-│    (never send work back to original polecat - it's gone)  │
+│  → If conflict: create task for available polecat          │
+│                                                             │
+│  Integration branch path:                                  │
+│  → MRs from epic children merge to integration/<epic>      │
+│  → When all children closed: land to main as one commit    │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -168,35 +242,15 @@ The slot:
 gt handoff  # Session cycles, polecat continues
 ```
 
-**Sandbox recreation**: Repair only. Should be rare.
+**Sandbox setup**: For active work. `gt sling` prepares a fresh branch for the assignment.
 
 ```bash
-gt polecat repair Toast  # Emergency: recreate corrupted worktree
+gt sling gt-xyz gastown  # Allocates capacity and prepares branch
 ```
 
-Session cycling happens constantly. Sandbox recreation should almost never happen
-during normal operation.
+Session cycling happens constantly. Sandbox setup/cleanup is tied to assignments.
 
 ## Anti-Patterns
-
-### "Idle" Polecats (They Don't Exist)
-
-**Myth:** Polecats wait between tasks in an idle pool.
-
-**Reality:** There is no idle state. Polecats don't exist without work:
-1. Work assigned → polecat spawned
-2. Work done → `gt done` → session exits → polecat nuked
-3. There is no step 3 where they wait around
-
-If you see a non-working polecat, it's in a **failure state**:
-
-| What you see | What it is | What went wrong |
-|--------------|------------|-----------------|
-| Session exists but not working | **Stalled** | Interrupted/crashed, never nudged |
-| Session done but didn't exit | **Zombie** | `gt done` failed during cleanup |
-
-Don't call these "idle" - that implies they're waiting for work. They're not.
-A stalled polecat is *supposed* to be working. A zombie is *supposed* to be dead.
 
 ### Manual State Transitions
 
@@ -211,28 +265,29 @@ gt polecat reset Toast   # DON'T: manual lifecycle control
 # Polecat signals its own completion:
 gt done  # (from inside the polecat session)
 
-# Only Witness nukes polecats:
-gt polecat nuke Toast  # (from Witness, after verification)
+# Only explicit nuke destroys polecats:
+gt polecat nuke Toast  # (destroys sandbox, identity persists)
 ```
 
-Polecats manage their own session lifecycle. The Witness manages sandbox lifecycle.
-External manipulation bypasses verification.
+Polecats manage their own session lifecycle. External manipulation bypasses verification.
 
-### Sandboxes Without Work (Stalled Polecats)
+### Sandboxes Without Work (Idle vs Done vs Stalled)
 
-**Anti-pattern:** A sandbox exists but no molecule is hooked, or the session isn't running.
+An idle polecat has no hook, no session, and no completion/MR cleanup state —
+this is **available capacity**.
 
-This is a **stalled** polecat. It means:
+A **done** polecat has completed work and exited, but branch/MR or cleanup state
+may still be attached. It is not reusable until cleanup resolves that state.
+
+A **stalled** polecat has a hook but no session — this is a **failure**:
 - The session crashed and wasn't nudged back to life
 - The hook was lost during a crash
 - State corruption occurred
 
-This is NOT an "idle" polecat waiting for work. It's stalled - supposed to be
-working but stopped unexpectedly.
-
-**Recovery:**
+**Recovery for stalled:**
 ```bash
-# From Witness:
+# Witness respawns the session in the existing sandbox
+# Or, if unrecoverable:
 gt polecat nuke Toast        # Clean up the stalled polecat
 gt sling gt-abc gastown      # Respawn with fresh polecat
 ```
@@ -261,16 +316,17 @@ Sessions cycle for these reasons:
 | `gt handoff` | Voluntary | Clean cycle to fresh context |
 | Context compaction | Automatic | Forced by Claude Code |
 | Crash/timeout | Failure | Witness respawns |
-| `gt done` | Completion | Session exits, Witness takes over |
+| `gt done` | Completion | Session exits, polecat goes done |
 
-All except `gt done` result in continued work. Only `gt done` signals completion.
+All except `gt done` result in continued work. Only `gt done` signals completion
+and retires the completed polecat session.
 
 ## Witness Responsibilities
 
 The Witness monitors polecats but does NOT:
 - Force session cycles (polecats self-manage via handoff)
 - Interrupt mid-step (unless truly stuck)
-- Nuke polecats (polecats self-nuke via `gt done`)
+- Reuse polecats after completion while cleanup/MR state remains
 
 The Witness DOES:
 - Detect and nudge stalled polecats (sessions that stopped unexpectedly)
@@ -280,7 +336,7 @@ The Witness DOES:
 
 ## Polecat Identity
 
-**Key insight:** Polecat *identity* is long-lived; only sessions and sandboxes are ephemeral.
+**Key insight:** Polecat *identity* is permanent; sessions are ephemeral, sandboxes are persistent.
 
 In the HOP model, every entity has a chain (CV) that tracks:
 - What work they've done
@@ -288,15 +344,16 @@ In the HOP model, every entity has a chain (CV) that tracks:
 - Skills demonstrated
 - Quality metrics
 
-The polecat *name* (Toast, Shadow, etc.) is a slot from a pool - truly ephemeral.
-But the *agent identity* that executes as that polecat accumulates a work history.
+The polecat *name* (Toast, Shadow, etc.) is a slot from a pool — persistent until
+explicit nuke. The *agent identity* that executes as that polecat accumulates a
+work history across all assignments.
 
 ```
-POLECAT IDENTITY (persistent)     SESSION (ephemeral)     SANDBOX (ephemeral)
+POLECAT IDENTITY (permanent)      SESSION (ephemeral)     SANDBOX (assignment-scoped)
 ├── CV chain                      ├── Claude instance     ├── Git worktree
 ├── Work history                  ├── Context window      ├── Branch
-├── Skills demonstrated           └── Dies on handoff     └── Dies on gt done
-└── Credit for work                   or gt done
+├── Skills demonstrated           └── Dies on handoff     └── Retired after cleanup
+└── Credit for work                   or gt done              by gt sling
 ```
 
 This distinction matters for:
@@ -305,8 +362,24 @@ This distinction matters for:
 - **Cost accounting** - Who pays for inference?
 - **Federation** - Agents having their own chains in a distributed world
 
+## Implementation Status
+
+As of 2026-03-07 (gt-o8g8 audit), all core lifecycle operations are **shipped and
+running in production**. See [design/polecat-lifecycle-patrol.md § 10](../design/polecat-lifecycle-patrol.md#10-implementation-status-gt-o8g8-audit-2026-03-07)
+for the full implementation matrix and [design/persistent-polecat-pool.md](../design/persistent-polecat-pool.md)
+for phase-by-phase shipping status.
+
+Key files:
+- `internal/cmd/done.go` — work submission, done-state handoff, session retirement
+- `internal/cmd/sling.go` + `polecat_spawn.go` — capacity allocation, branch setup
+- `internal/cmd/handoff.go` — session cycling for all roles
+- `internal/witness/handlers.go` — cleanup pipeline, POLECAT_DONE routing, zombie/orphan detection
+- `internal/polecat/manager.go` — stale detection, done-state projection, pool management
+
 ## Related Documentation
 
 - [Overview](../overview.md) - Role taxonomy and architecture
 - [Molecules](molecules.md) - Molecule execution and polecat workflow
 - [Propulsion Principle](propulsion-principle.md) - Why work triggers immediate execution
+- [Polecat Lifecycle Patrol](../design/polecat-lifecycle-patrol.md) - Implementation details, cleanup stages, patrol coordination
+- [Persistent Polecat Pool](../design/persistent-polecat-pool.md) - Pool management design and shipping status

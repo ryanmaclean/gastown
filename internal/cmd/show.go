@@ -3,8 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"syscall"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -46,17 +45,88 @@ func runShow(cmd *cobra.Command, args []string) error {
 	return execBdShow(args)
 }
 
-// execBdShow replaces the current process with 'bd show'.
-func execBdShow(args []string) error {
-	bdPath, err := exec.LookPath("bd")
-	if err != nil {
-		return fmt.Errorf("bd not found in PATH: %w", err)
+// extractBeadIDFromArgs returns the first positional bead ID, falling back to
+// bd show's --id form for IDs that look like flags. bd show processes positional
+// IDs before --id values even when --id appears earlier in argv.
+func extractBeadIDFromArgs(args []string) string {
+	idFlag := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			break
+		}
+		if strings.HasPrefix(arg, "--id=") {
+			if idFlag == "" {
+				idFlag = strings.TrimPrefix(arg, "--id=")
+			}
+			continue
+		}
+		if arg == "--id" {
+			if i+1 < len(args) {
+				if idFlag == "" {
+					idFlag = args[i+1]
+				}
+				i++
+			}
+			continue
+		}
+		if showFlagConsumesNextArg(arg) {
+			i++
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return arg
+		}
+	}
+	return idFlag
+}
+
+func showFlagConsumesNextArg(arg string) bool {
+	switch arg {
+	case "--as-of", "--actor", "--db", "--directory", "--dolt-auto-commit", "--format", "-C":
+		return true
+	default:
+		return false
+	}
+}
+
+type bdShowInvocation struct {
+	Dir         string
+	Env         []string
+	ExecArgs    []string
+	CommandArgs []string
+}
+
+func newBdShowInvocation(args []string, environ []string) bdShowInvocation {
+	dir := ""
+	if beadID := extractBeadIDFromArgs(args); beadID != "" {
+		if resolved := resolveBeadDir(beadID); resolved != "" && resolved != "." {
+			dir = resolved
+		}
 	}
 
-	// Build args: bd show <all-args>
-	// argv[0] must be the program name for exec
-	fullArgs := append([]string{"bd", "show"}, args...)
+	bdc := &bdCmd{
+		args:   append([]string{"show"}, args...),
+		env:    environ,
+		stderr: os.Stderr,
+	}
+	if dir != "" {
+		bdc.Dir(dir)
+	}
+	cmd := bdc.Build()
+	commandArgs := append([]string(nil), cmd.Args[1:]...)
 
-	// Replace process with bd show
-	return syscall.Exec(bdPath, fullArgs, os.Environ())
+	return bdShowInvocation{
+		Dir:         cmd.Dir,
+		Env:         cmd.Env,
+		ExecArgs:    cmd.Args,
+		CommandArgs: commandArgs,
+	}
+}
+
+func currentBdShowInvocation(args []string) bdShowInvocation {
+	return newBdShowInvocation(args, os.Environ())
 }

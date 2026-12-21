@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/formula"
 	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/style"
@@ -18,9 +19,9 @@ import (
 
 // Synthesis command flags
 var (
-	synthesisRig     string
-	synthesisDryRun  bool
-	synthesisForce   bool
+	synthesisRig      string
+	synthesisDryRun   bool
+	synthesisForce    bool
 	synthesisReviewID string
 )
 
@@ -120,7 +121,7 @@ type ConvoyMeta struct {
 	ID          string   `json:"id"`
 	Title       string   `json:"title"`
 	Status      string   `json:"status"`
-	Formula     string   `json:"formula,omitempty"`     // Formula name
+	Formula     string   `json:"formula,omitempty"`      // Formula name
 	FormulaPath string   `json:"formula_path,omitempty"` // Path to formula file
 	ReviewID    string   `json:"review_id,omitempty"`    // Review ID for output paths
 	LegIssues   []string `json:"leg_issues,omitempty"`   // Tracked leg issue IDs
@@ -321,6 +322,33 @@ func runSynthesisClose(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// Read convoy to validate lifecycle state before closing
+	showArgs := []string{"show", convoyID, "--json"}
+	showCmd := exec.Command("bd", showArgs...)
+	showCmd.Dir = townBeads
+	var showOut bytes.Buffer
+	showCmd.Stdout = &showOut
+	if err := showCmd.Run(); err != nil {
+		return fmt.Errorf("reading convoy '%s': %w", convoyID, err)
+	}
+	var convoys []struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(showOut.Bytes(), &convoys); err != nil || len(convoys) == 0 {
+		return fmt.Errorf("parsing convoy '%s': invalid response", convoyID)
+	}
+	status := convoys[0].Status
+
+	if err := ensureKnownConvoyStatus(status); err != nil {
+		return fmt.Errorf("convoy '%s' has invalid lifecycle state: %w", convoyID, err)
+	}
+
+	// Idempotent: if already closed, just report it
+	if normalizeConvoyStatus(status) == convoyStatusClosed {
+		fmt.Printf("%s Convoy %s is already closed\n", style.Dim.Render("○"), convoyID)
+		return nil
+	}
+
 	// Close the convoy
 	closeArgs := []string{"close", convoyID, "--reason=synthesis complete"}
 	if sessionID := runtime.SessionIDFromEnv(); sessionID != "" {
@@ -359,17 +387,18 @@ func getConvoyMeta(convoyID string) (*ConvoyMeta, error) {
 	}
 
 	var convoys []struct {
-		ID          string `json:"id"`
-		Title       string `json:"title"`
-		Status      string `json:"status"`
-		Description string `json:"description"`
-		Type        string `json:"issue_type"`
+		ID          string   `json:"id"`
+		Title       string   `json:"title"`
+		Status      string   `json:"status"`
+		Description string   `json:"description"`
+		Type        string   `json:"issue_type"`
+		Labels      []string `json:"labels"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &convoys); err != nil {
 		return nil, fmt.Errorf("parsing convoy data: %w", err)
 	}
 
-	if len(convoys) == 0 || convoys[0].Type != "convoy" {
+	if len(convoys) == 0 || !isConvoyIssue(convoys[0].Type, convoys[0].Labels) {
 		return nil, fmt.Errorf("'%s' is not a convoy", convoyID)
 	}
 
@@ -400,7 +429,10 @@ func getConvoyMeta(convoyID string) (*ConvoyMeta, error) {
 	}
 
 	// Get tracked leg issues
-	tracked := getTrackedIssues(townBeads, convoyID)
+	tracked, err := getTrackedIssues(townBeads, convoyID)
+	if err != nil {
+		return nil, fmt.Errorf("getting tracked issues for convoy %s: %w", convoyID, err)
+	}
 	for _, t := range tracked {
 		meta.LegIssues = append(meta.LegIssues, t.ID)
 	}
@@ -470,15 +502,26 @@ func collectLegOutputs(meta *ConvoyMeta, f *formula.Formula) ([]LegOutput, bool,
 }
 
 // expandOutputPath expands template variables in output paths.
-// Supports: {{review_id}}, {{leg.id}}
+// Supports Go template output syntax plus legacy bare placeholders.
 func expandOutputPath(directory, pattern, reviewID, legID string) string {
-	// Expand directory
-	dir := strings.ReplaceAll(directory, "{{review_id}}", reviewID)
-
-	// Expand pattern
-	file := strings.ReplaceAll(pattern, "{{leg.id}}", legID)
-
+	dir := expandOutputTemplate(directory, reviewID, legID)
+	file := expandOutputTemplate(pattern, reviewID, legID)
 	return filepath.Join(dir, file)
+}
+
+func expandOutputTemplate(tmplText, reviewID, legID string) string {
+	ctx := map[string]interface{}{
+		"review_id": reviewID,
+		"leg": map[string]interface{}{
+			"id": legID,
+		},
+	}
+	if rendered, err := renderTemplate(tmplText, ctx); err == nil {
+		return rendered
+	}
+
+	text := strings.ReplaceAll(tmplText, "{{review_id}}", reviewID)
+	return strings.ReplaceAll(text, "{{leg.id}}", legID)
 }
 
 // createSynthesisBead creates a bead for the synthesis step.
@@ -497,10 +540,25 @@ func createSynthesisBead(convoyID string, meta *ConvoyMeta, f *formula.Formula,
 	desc.WriteString(fmt.Sprintf("review_id: %s\n", reviewID))
 	desc.WriteString("\n")
 
+	var outputDir, outputSynthesis string
+	if f != nil && f.Output != nil {
+		outputDir = expandOutputTemplate(f.Output.Directory, reviewID, "")
+		outputSynthesis = f.Output.Synthesis
+	}
+
 	// Add synthesis instructions from formula
 	if f != nil && f.Synthesis != nil && f.Synthesis.Description != "" {
+		formulaName := meta.Formula
+		if formulaName == "" {
+			formulaName = f.Name
+		}
+		synCtx := formulaTemplateContext(formulaName, meta.Title, reviewID, 0, "", nil, nil, nil)
+		synCtx["problem"] = meta.Title
+		addOutputTemplateContext(synCtx, outputDir, outputSynthesis)
+		synDesc := renderTemplateOrDefault(f.Synthesis.Description, synCtx, f.Synthesis.Description)
+
 		desc.WriteString("## Instructions\n\n")
-		desc.WriteString(f.Synthesis.Description)
+		desc.WriteString(synDesc)
 		desc.WriteString("\n\n")
 	}
 
@@ -520,9 +578,13 @@ func createSynthesisBead(convoyID string, meta *ConvoyMeta, f *formula.Formula,
 
 	// Add output path if configured
 	if f != nil && f.Output != nil && f.Output.Synthesis != "" {
-		outputPath := strings.ReplaceAll(f.Output.Directory, "{{review_id}}", reviewID)
-		outputPath = filepath.Join(outputPath, f.Output.Synthesis)
+		outputPath := filepath.Join(outputDir, f.Output.Synthesis)
 		desc.WriteString(fmt.Sprintf("\n## Output\n\nWrite synthesis to: %s\n", outputPath))
+	}
+
+	// Guard against flag-like synthesis titles (gt-e0kx5)
+	if beads.IsFlagLikeTitle(title) {
+		return "", fmt.Errorf("refusing to create synthesis bead: title %q looks like a CLI flag", title)
 	}
 
 	// Create the bead
@@ -554,19 +616,16 @@ func createSynthesisBead(convoyID string, meta *ConvoyMeta, f *formula.Formula,
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		// Try to extract ID from non-JSON output
+		// Try to extract ID from non-JSON output (bead IDs have format: prefix-id)
 		out := strings.TrimSpace(stdout.String())
-		if strings.HasPrefix(out, "hq-") || strings.HasPrefix(out, "gt-") {
+		if looksLikeIssueID(out) {
 			return out, nil
 		}
 		return "", fmt.Errorf("parsing created bead: %w", err)
 	}
 
-	// Add tracking relation: convoy tracks synthesis
-	depArgs := []string{"dep", "add", convoyID, result.ID, "--type=tracks"}
-	depCmd := exec.Command("bd", depArgs...)
-	depCmd.Dir = townBeads
-	_ = depCmd.Run() // Non-fatal if this fails
+	// Add tracking relation: convoy tracks synthesis.
+	_ = addTrackingRelationFn(townBeads, convoyID, result.ID) // Non-fatal if this fails
 
 	return result.ID, nil
 }

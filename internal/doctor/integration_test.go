@@ -17,6 +17,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/tmux"
 )
 
 // TestIntegrationTownSetup verifies that a fresh town setup passes all doctor checks.
@@ -57,6 +61,19 @@ func TestIntegrationOrphanSessionDetection(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 
+	townRoot := setupIntegrationTown(t)
+
+	// Create test rigs (gastown → prefix "ga", niflheim → prefix "ni")
+	createTestRig(t, townRoot, "gastown")
+	createTestRig(t, townRoot, "niflheim")
+
+	// Initialize the session prefix registry so ParseSessionName can resolve prefixes
+	oldRegistry := session.DefaultRegistry()
+	defer session.SetDefaultRegistry(oldRegistry)
+	if err := session.InitRegistry(townRoot); err != nil {
+		t.Fatalf("InitRegistry: %v", err)
+	}
+
 	tests := []struct {
 		name         string
 		sessionName  string
@@ -65,26 +82,20 @@ func TestIntegrationOrphanSessionDetection(t *testing.T) {
 		// Valid Gas Town sessions should NOT be detected as orphans
 		{"mayor_session", "hq-mayor", false},
 		{"deacon_session", "hq-deacon", false},
-		{"witness_session", "gt-gastown-witness", false},
-		{"refinery_session", "gt-gastown-refinery", false},
-		{"crew_session", "gt-gastown-crew-max", false},
-		{"polecat_session", "gt-gastown-polecat-abc123", false},
+		{"witness_session", "ga-witness", false},
+		{"refinery_session", "ga-refinery", false},
+		{"crew_session", "ga-crew-max", false},
+		{"polecat_session", "ga-abc123", false},
 
 		// Different rig names
-		{"niflheim_witness", "gt-niflheim-witness", false},
-		{"niflheim_crew", "gt-niflheim-crew-codex1", false},
+		{"niflheim_witness", "ni-witness", false},
+		{"niflheim_crew", "ni-crew-codex1", false},
 
 		// Invalid sessions SHOULD be detected as orphans
-		{"unknown_rig", "gt-unknownrig-witness", true},
-		{"malformed", "gt-only-two", true}, // Only 2 parts after gt
-		{"non_gt_prefix", "foo-gastown-witness", false}, // Not a gt- session, should be ignored
+		{"unknown_prefix", "xx-witness", true},          // Unregistered prefix
+		{"unregistered_prefix", "gt-only-two", true},    // "gt" not in test registry
+		{"non_gt_prefix", "foo-gastown-witness", false}, // Not a GT session, ignored
 	}
-
-	townRoot := setupIntegrationTown(t)
-
-	// Create test rigs
-	createTestRig(t, townRoot, "gastown")
-	createTestRig(t, townRoot, "niflheim")
 
 	check := NewOrphanSessionCheck()
 	ctx := &CheckContext{TownRoot: townRoot}
@@ -100,7 +111,7 @@ func TestIntegrationOrphanSessionDetection(t *testing.T) {
 			if tt.expectOrphan && isValid {
 				t.Errorf("session %q should be detected as orphan but was marked valid", tt.sessionName)
 			}
-			if !tt.expectOrphan && !isValid && strings.HasPrefix(tt.sessionName, "gt-") {
+			if !tt.expectOrphan && !isValid && session.HasKnownPrefix(tt.sessionName) {
 				t.Errorf("session %q should be valid but was detected as orphan", tt.sessionName)
 			}
 		})
@@ -115,17 +126,25 @@ func TestIntegrationOrphanSessionDetection(t *testing.T) {
 
 // TestIntegrationCrewSessionProtection verifies crew sessions are never auto-killed.
 func TestIntegrationCrewSessionProtection(t *testing.T) {
+	// Register prefixes so ParseSessionName can resolve session names
+	oldRegistry := session.DefaultRegistry()
+	defer session.SetDefaultRegistry(oldRegistry)
+	r := session.NewPrefixRegistry()
+	r.Register("ga", "gastown")
+	r.Register("ni", "niflheim")
+	session.SetDefaultRegistry(r)
+
 	tests := []struct {
 		name     string
 		session  string
 		isCrew   bool
 	}{
-		{"simple_crew", "gt-gastown-crew-max", true},
-		{"crew_with_numbers", "gt-gastown-crew-worker1", true},
-		{"crew_different_rig", "gt-niflheim-crew-codex1", true},
-		{"witness_not_crew", "gt-gastown-witness", false},
-		{"refinery_not_crew", "gt-gastown-refinery", false},
-		{"polecat_not_crew", "gt-gastown-polecat-abc", false},
+		{"simple_crew", "ga-crew-max", true},
+		{"crew_with_numbers", "ga-crew-worker1", true},
+		{"crew_different_rig", "ni-crew-codex1", true},
+		{"witness_not_crew", "ga-witness", false},
+		{"refinery_not_crew", "ga-refinery", false},
+		{"polecat_not_crew", "ga-abc", false},
 		{"mayor_not_crew", "hq-mayor", false},
 	}
 
@@ -248,15 +267,22 @@ func TestIntegrationBeadsDirRigLevel(t *testing.T) {
 // This catches the scenario where BEADS_DIR is set globally to town beads but a rig
 // session should have rig-level beads.
 func TestIntegrationEnvVarsBeadsDirMismatch(t *testing.T) {
+	// Register prefix so session names can be parsed
+	oldRegistry := session.DefaultRegistry()
+	defer session.SetDefaultRegistry(oldRegistry)
+	r := session.NewPrefixRegistry()
+	r.Register("ga", "gastown")
+	session.SetDefaultRegistry(r)
+
 	townRoot := "/town" // Fixed path for consistent expected values
 	townBeadsDir := townRoot + "/.beads"
 	rigBeadsDir := townRoot + "/gastown/.beads"
 
 	// Create mock reader with mismatched BEADS_DIR
 	reader := &mockEnvReaderIntegration{
-		sessions: []string{"gt-gastown-witness"},
+		sessions: []string{"ga-witness"},
 		sessionEnvs: map[string]map[string]string{
-			"gt-gastown-witness": {
+			"ga-witness": {
 				"GT_ROLE":   "witness",
 				"GT_RIG":    "gastown",
 				"BEADS_DIR": townBeadsDir, // WRONG: Should be rigBeadsDir
@@ -524,6 +550,14 @@ func TestIntegrationNoFalsePositives(t *testing.T) {
 
 // TestIntegrationSessionNaming verifies session name parsing is consistent.
 func TestIntegrationSessionNaming(t *testing.T) {
+	// Register prefixes so ParseSessionName can resolve session names
+	oldRegistry := session.DefaultRegistry()
+	defer session.SetDefaultRegistry(oldRegistry)
+	r := session.NewPrefixRegistry()
+	r.Register("ga", "gastown")
+	r.Register("ni", "niflheim")
+	session.SetDefaultRegistry(r)
+
 	tests := []struct {
 		name        string
 		sessionName string
@@ -540,21 +574,21 @@ func TestIntegrationSessionNaming(t *testing.T) {
 		},
 		{
 			name:        "witness",
-			sessionName: "gt-gastown-witness",
+			sessionName: "ga-witness",
 			wantRig:     "gastown",
 			wantRole:    "witness",
 			wantName:    "",
 		},
 		{
 			name:        "crew",
-			sessionName: "gt-gastown-crew-max",
+			sessionName: "ga-crew-max",
 			wantRig:     "gastown",
 			wantRole:    "crew",
 			wantName:    "max",
 		},
 		{
 			name:        "crew_multipart_name",
-			sessionName: "gt-niflheim-crew-codex1",
+			sessionName: "ni-crew-codex1",
 			wantRig:     "niflheim",
 			wantRole:    "crew",
 			wantName:    "codex1",
@@ -571,7 +605,120 @@ func TestIntegrationSessionNaming(t *testing.T) {
 	}
 }
 
+// TestIntegrationMultiTownSocketIsolation verifies that two towns get distinct
+// tmux sockets and that sessions on one socket are invisible from the other.
+func TestIntegrationMultiTownSocketIsolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	origSocket := tmux.GetDefaultSocket()
+	origRegistry := session.DefaultRegistry()
+	t.Cleanup(func() {
+		tmux.SetDefaultSocket(origSocket)
+		session.SetDefaultRegistry(origRegistry)
+	})
+
+	townA := setupIntegrationTown(t)
+	townB := setupIntegrationTown(t)
+
+	createTestRig(t, townA, "gastown")
+	createTestRig(t, townB, "gastown")
+
+	// Init townA and capture its socket
+	if err := session.InitRegistry(townA); err != nil {
+		t.Fatalf("InitRegistry(townA): %v", err)
+	}
+	socketA := tmux.GetDefaultSocket()
+
+	// Reset and init townB
+	tmux.SetDefaultSocket("")
+	if err := session.InitRegistry(townB); err != nil {
+		t.Fatalf("InitRegistry(townB): %v", err)
+	}
+	socketB := tmux.GetDefaultSocket()
+
+	if socketA == socketB {
+		t.Fatalf("two towns produced the same socket %q; expected distinct sockets", socketA)
+	}
+	if socketA == "" {
+		t.Fatal("socketA is empty after InitRegistry")
+	}
+	if socketB == "" {
+		t.Fatal("socketB is empty after InitRegistry")
+	}
+	t.Logf("socketA=%s  socketB=%s", socketA, socketB)
+
+	// Real tmux isolation (requires tmux binary)
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Log("tmux not found, skipping live isolation subtests")
+	} else {
+		tmA := tmux.NewTmuxWithSocket(socketA)
+		tmB := tmux.NewTmuxWithSocket(socketB)
+		t.Cleanup(func() {
+			tmA.KillServer()
+			tmB.KillServer()
+		})
+
+		if err := tmA.NewSessionWithCommand("ga-witness", ".", "sleep 300"); err != nil {
+			t.Fatalf("create session on socketA: %v", err)
+		}
+
+		// socketB must NOT see ga-witness
+		sessionsB, err := tmB.ListSessions()
+		if err == nil {
+			for _, s := range sessionsB {
+				if s == "ga-witness" {
+					t.Errorf("socketB sees ga-witness — isolation broken")
+				}
+			}
+		}
+
+		// socketA must see it
+		has, err := tmA.HasSession("ga-witness")
+		if err != nil {
+			t.Errorf("HasSession on socketA: %v", err)
+		}
+		if !has {
+			t.Errorf("socketA does not see ga-witness")
+		}
+	}
+
+	// Verify the split-brain check passes when the "default" socket has no
+	// Gas Town sessions.  We mock the default lister to avoid interacting with
+	// the user's real default tmux socket.
+	tmux.SetDefaultSocket(socketA)
+	checkA := NewSocketSplitBrainCheck()
+	checkA.defaultListerForTest = &emptySessionLister{}
+	result := checkA.Run(&CheckContext{TownRoot: townA})
+	if result.Status != StatusOK {
+		t.Errorf("split-brain check: want StatusOK, got %v: %s", result.Status, result.Message)
+		for _, d := range result.Details {
+			t.Logf("  detail: %s", d)
+		}
+	}
+
+	// Cross-socket isolation via split-brain check: set default to socketB and
+	// ensure sessions created on socketA don't cause a warning for townB.
+	tmux.SetDefaultSocket(socketB)
+	checkB := NewSocketSplitBrainCheck()
+	checkB.defaultListerForTest = &emptySessionLister{}
+	resultB := checkB.Run(&CheckContext{TownRoot: townB})
+	if resultB.Status != StatusOK {
+		t.Errorf("split-brain check for townB: want StatusOK, got %v: %s",
+			resultB.Status, resultB.Message)
+	}
+
+}
+
 // Helper functions
+
+// emptySessionLister is a socketSessionLister that reports no sessions,
+// used to isolate split-brain tests from the real "default" tmux socket.
+type emptySessionLister struct{}
+
+func (e *emptySessionLister) ListSessions() ([]string, error) { return nil, nil }
+func (e *emptySessionLister) KillSessionWithProcesses(string) error { return nil }
 
 // mockEnvReaderIntegration implements SessionEnvReader for integration tests.
 type mockEnvReaderIntegration struct {
@@ -743,14 +890,14 @@ func setupMockBeads(t *testing.T, townRoot, rigName string) {
 			"labels":     []string{"gt:rig"},
 		},
 		{
-			"id":         prefix + "-" + rigName + "-witness",
+			"id":         beads.WitnessBeadIDWithPrefix(prefix, rigName),
 			"title":      "Witness for " + rigName,
 			"status":     "open",
 			"issue_type": "agent",
 			"labels":     []string{"gt:agent"},
 		},
 		{
-			"id":         prefix + "-" + rigName + "-refinery",
+			"id":         beads.RefineryBeadIDWithPrefix(prefix, rigName),
 			"title":      "Refinery for " + rigName,
 			"status":     "open",
 			"issue_type": "agent",
@@ -804,6 +951,13 @@ func setupMockBeads(t *testing.T, townRoot, rigName string) {
 		{
 			"id":         "hq-deacon-role",
 			"title":      "Deacon Role",
+			"status":     "open",
+			"issue_type": "role",
+			"labels":     []string{"gt:role"},
+		},
+		{
+			"id":         "hq-dog-role",
+			"title":      "Dog Role",
 			"status":     "open",
 			"issue_type": "role",
 			"labels":     []string{"gt:role"},

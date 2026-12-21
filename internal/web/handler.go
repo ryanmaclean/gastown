@@ -1,21 +1,23 @@
 package web
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"html/template"
 	"io/fs"
 	"log"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/config"
 )
 
 //go:embed static
 var staticFiles embed.FS
-
-// fetchTimeout is the maximum time allowed for all data fetches to complete.
-const fetchTimeout = 8 * time.Second
 
 // ConvoyFetcher defines the interface for fetching convoy data.
 type ConvoyFetcher interface {
@@ -35,32 +37,155 @@ type ConvoyFetcher interface {
 	FetchActivity() ([]ActivityRow, error)
 }
 
-// ConvoyHandler handles HTTP requests for the convoy dashboard.
-type ConvoyHandler struct {
-	fetcher  ConvoyFetcher
-	template *template.Template
+// expandCacheEntry holds a cached expanded-view response.
+type expandCacheEntry struct {
+	body []byte
+	time time.Time
 }
 
-// NewConvoyHandler creates a new convoy handler with the given fetcher.
-func NewConvoyHandler(fetcher ConvoyFetcher) (*ConvoyHandler, error) {
+// ConvoyHandler handles HTTP requests for the convoy dashboard.
+type ConvoyHandler struct {
+	fetcher      ConvoyFetcher
+	template     *template.Template
+	fetchTimeout time.Duration
+	csrfToken    string
+
+	// Response cache: prevents cascading bd process storms when multiple
+	// browser tabs or htmx auto-refresh requests arrive faster than fetches
+	// complete. See GH#2618.
+	cacheMu    sync.Mutex
+	cacheBody  []byte
+	cacheTime  time.Time
+	cacheTTL   time.Duration
+	cacheInUse sync.Mutex // serializes concurrent fetches (only one runs at a time)
+
+	// Expanded-view cache: expanded views previously bypassed the response
+	// cache entirely, allowing process storms via repeated ?expand= requests.
+	// See GH#3117.
+	expandCacheMu sync.Mutex
+	expandCache   map[string]expandCacheEntry
+}
+
+// defaultCacheTTL is the minimum interval between full dashboard fetches.
+// Requests arriving within this window get the cached response.
+const defaultCacheTTL = 10 * time.Second
+
+// NewConvoyHandler creates a new convoy handler with the given fetcher, fetch timeout, and CSRF token.
+func NewConvoyHandler(fetcher ConvoyFetcher, fetchTimeout time.Duration, csrfToken string) (*ConvoyHandler, error) {
 	tmpl, err := LoadTemplates()
 	if err != nil {
 		return nil, err
 	}
 
 	return &ConvoyHandler{
-		fetcher:  fetcher,
-		template: tmpl,
+		fetcher:      fetcher,
+		template:     tmpl,
+		fetchTimeout: fetchTimeout,
+		csrfToken:    csrfToken,
+		cacheTTL:     defaultCacheTTL,
 	}, nil
 }
 
 // ServeHTTP handles GET / requests and renders the convoy dashboard.
+// Uses a response cache to prevent bd process storms from overlapping
+// requests (htmx auto-refresh, multiple tabs). Only one fetch cycle
+// runs at a time; concurrent requests get the cached response.
 func (h *ConvoyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Check for expand parameter (fullscreen a specific panel)
+	// Check for expand parameter — expanded views render a different template
+	// variant but are still cached to prevent process storms (GH#3117).
 	expandPanel := r.URL.Query().Get("expand")
 
-	// Create a timeout context for all fetches
-	ctx, cancel := context.WithTimeout(r.Context(), fetchTimeout)
+	// Fast path: serve from cache if fresh.
+	if expandPanel == "" {
+		h.cacheMu.Lock()
+		if len(h.cacheBody) > 0 && time.Since(h.cacheTime) < h.cacheTTL {
+			body := h.cacheBody
+			h.cacheMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if _, err := w.Write(body); err != nil {
+				log.Printf("dashboard: cached response write failed: %v", err)
+			}
+			return
+		}
+		h.cacheMu.Unlock()
+	} else {
+		// Expanded views: check per-panel cache to prevent process storms
+		h.expandCacheMu.Lock()
+		if entry, ok := h.expandCache[expandPanel]; ok && time.Since(entry.time) < h.cacheTTL {
+			body := entry.body
+			h.expandCacheMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if _, err := w.Write(body); err != nil {
+				log.Printf("dashboard: cached expand response write failed: %v", err)
+			}
+			return
+		}
+		h.expandCacheMu.Unlock()
+	}
+
+	// Serialize fetch cycles: only one request triggers a full fetch at a time.
+	// Others wait and will likely hit the cache when this one finishes.
+	h.cacheInUse.Lock()
+	defer h.cacheInUse.Unlock()
+
+	// Double-check cache after acquiring lock (another request may have populated it).
+	if expandPanel == "" {
+		h.cacheMu.Lock()
+		if len(h.cacheBody) > 0 && time.Since(h.cacheTime) < h.cacheTTL {
+			body := h.cacheBody
+			h.cacheMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if _, err := w.Write(body); err != nil {
+				log.Printf("dashboard: cached response write failed: %v", err)
+			}
+			return
+		}
+		h.cacheMu.Unlock()
+	} else {
+		h.expandCacheMu.Lock()
+		if entry, ok := h.expandCache[expandPanel]; ok && time.Since(entry.time) < h.cacheTTL {
+			body := entry.body
+			h.expandCacheMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if _, err := w.Write(body); err != nil {
+				log.Printf("dashboard: cached expand response write failed: %v", err)
+			}
+			return
+		}
+		h.expandCacheMu.Unlock()
+	}
+
+	body := h.fetchAndRender(r, expandPanel)
+	if body == nil {
+		http.Error(w, "Failed to render template", http.StatusInternalServerError)
+		return
+	}
+
+	// Update cache
+	if expandPanel == "" {
+		h.cacheMu.Lock()
+		h.cacheBody = body
+		h.cacheTime = time.Now()
+		h.cacheMu.Unlock()
+	} else {
+		h.expandCacheMu.Lock()
+		if h.expandCache == nil {
+			h.expandCache = make(map[string]expandCacheEntry)
+		}
+		h.expandCache[expandPanel] = expandCacheEntry{body: body, time: time.Now()}
+		h.expandCacheMu.Unlock()
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, err := w.Write(body); err != nil {
+		log.Printf("dashboard: response write failed: %v", err)
+	}
+}
+
+// fetchAndRender runs all 14 fetchers in parallel and renders the template.
+// Returns the rendered HTML bytes, or nil on template error.
+func (h *ConvoyHandler) fetchAndRender(r *http.Request, expandPanel string) []byte {
+	ctx, cancel := context.WithTimeout(r.Context(), h.fetchTimeout)
 	defer cancel()
 
 	var (
@@ -208,7 +333,10 @@ func (h *ConvoyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-done:
 		// All fetches completed
 	case <-ctx.Done():
-		log.Printf("dashboard: fetch timeout after %v", fetchTimeout)
+		log.Printf("dashboard: fetch timeout after %v", h.fetchTimeout)
+		// Goroutines may still be writing to shared result variables.
+		// Wait for them to finish to avoid a data race on read below.
+		<-done
 	}
 
 	// Compute summary from already-fetched data
@@ -231,14 +359,16 @@ func (h *ConvoyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Activity:    activity,
 		Summary:     summary,
 		Expand:      expandPanel,
+		CSRFToken:   h.csrfToken,
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
-	if err := h.template.ExecuteTemplate(w, "convoy.html", data); err != nil {
-		http.Error(w, "Failed to render template", http.StatusInternalServerError)
-		return
+	var buf bytes.Buffer
+	if err := h.template.ExecuteTemplate(&buf, "convoy.html", data); err != nil {
+		log.Printf("dashboard: template execution failed: %v", err)
+		return nil
 	}
+
+	return buf.Bytes()
 }
 
 // computeSummary calculates dashboard stats and alerts from fetched data.
@@ -315,14 +445,33 @@ func enrichIssuesWithAssignees(issues []IssueRow, hooks []HookRow) []IssueRow {
 	return issues
 }
 
+// generateCSRFToken creates a cryptographically random token for CSRF protection.
+func generateCSRFToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("failed to generate CSRF token: %v", err)
+	}
+	return hex.EncodeToString(b)
+}
+
 // NewDashboardMux creates an HTTP handler that serves both the dashboard and API.
-func NewDashboardMux(fetcher ConvoyFetcher) (http.Handler, error) {
-	convoyHandler, err := NewConvoyHandler(fetcher)
+// webCfg may be nil, in which case defaults are used.
+func NewDashboardMux(fetcher ConvoyFetcher, webCfg *config.WebTimeoutsConfig) (http.Handler, error) {
+	if webCfg == nil {
+		webCfg = config.DefaultWebTimeoutsConfig()
+	}
+
+	csrfToken := generateCSRFToken()
+
+	fetchTimeout := config.ParseDurationOrDefault(webCfg.FetchTimeout, 8*time.Second)
+	convoyHandler, err := NewConvoyHandler(fetcher, fetchTimeout, csrfToken)
 	if err != nil {
 		return nil, err
 	}
 
-	apiHandler := NewAPIHandler()
+	defaultRunTimeout := config.ParseDurationOrDefault(webCfg.DefaultRunTimeout, 30*time.Second)
+	maxRunTimeout := config.ParseDurationOrDefault(webCfg.MaxRunTimeout, 60*time.Second)
+	apiHandler := NewAPIHandler(defaultRunTimeout, maxRunTimeout, csrfToken)
 
 	// Create static file server from embedded files
 	staticFS, err := fs.Sub(staticFiles, "static")

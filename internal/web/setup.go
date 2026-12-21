@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,36 +16,50 @@ import (
 )
 
 // SetupHandler handles the setup flow when no workspace exists.
-type SetupHandler struct{}
-
-// NewSetupHandler creates a new setup handler.
-func NewSetupHandler() *SetupHandler {
-	return &SetupHandler{}
+type SetupHandler struct {
+	csrfToken string
 }
 
-// ServeHTTP renders the setup page.
+// NewSetupHandler creates a new setup handler with the given CSRF token.
+func NewSetupHandler(csrfToken string) *SetupHandler {
+	return &SetupHandler{csrfToken: csrfToken}
+}
+
+// ServeHTTP renders the setup page with the CSRF token injected.
 func (h *SetupHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(setupHTML))
+	html := strings.Replace(setupHTML, "<!--CSRF_TOKEN-->", h.csrfToken, 1)
+	_, _ = w.Write([]byte(html))
 }
 
 // SetupAPIHandler handles API requests for setup operations.
-type SetupAPIHandler struct{}
+type SetupAPIHandler struct {
+	csrfToken string
+}
 
-// NewSetupAPIHandler creates a new setup API handler.
-func NewSetupAPIHandler() *SetupAPIHandler {
-	return &SetupAPIHandler{}
+// NewSetupAPIHandler creates a new setup API handler with the given CSRF token.
+func NewSetupAPIHandler(csrfToken string) *SetupAPIHandler {
+	if csrfToken == "" {
+		log.Printf("WARNING: SetupAPIHandler created with empty CSRF token — POST requests will not be protected")
+	}
+	return &SetupAPIHandler{csrfToken: csrfToken}
 }
 
 // ServeHTTP routes setup API requests.
 func (h *SetupAPIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	// No CORS headers — the setup page is served from the same origin.
 
 	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusNoContent)
 		return
+	}
+
+	// Validate CSRF token on all POST requests.
+	if r.Method == http.MethodPost && h.csrfToken != "" {
+		if r.Header.Get("X-Dashboard-Token") != h.csrfToken {
+			h.sendError(w, "Invalid or missing dashboard token", http.StatusForbidden)
+			return
+		}
 	}
 
 	path := strings.TrimPrefix(r.URL.Path, "/api")
@@ -79,6 +95,7 @@ type CheckWorkspaceRequest struct {
 type LaunchRequest struct {
 	Path string `json:"path"`
 	Port int    `json:"port"`
+	Bind string `json:"bind"`
 }
 
 // CheckWorkspaceResponse is the response for workspace checks.
@@ -116,20 +133,31 @@ func (h *SetupAPIHandler) handleInstall(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Expand ~ to home directory
-	if strings.HasPrefix(req.Path, "~/") {
-		home, _ := os.UserHomeDir()
-		req.Path = filepath.Join(home, req.Path[2:])
+	// Expand ~ to home directory (with path cleaning to prevent traversal).
+	// Absolute paths (e.g., /opt/workspace) are intentionally allowed —
+	// this is a localhost-only dashboard and users may install workspaces anywhere.
+	expanded, err := expandHomePath(req.Path)
+	if err != nil {
+		log.Printf("handleInstall: expandHomePath(%q) failed: %v", req.Path, err)
+		h.sendError(w, "Invalid path", http.StatusBadRequest)
+		return
 	}
+	req.Path = expanded
 
-	// Build gt install command
-	args := []string{"install", req.Path}
+	// Build gt install command. Flags go first, then -- to end flag parsing,
+	// then the positional path (prevents paths like "--help" being parsed as flags).
+	args := []string{"install"}
 	if req.Name != "" {
+		if !isValidID(req.Name) {
+			h.sendError(w, "Invalid workspace name format", http.StatusBadRequest)
+			return
+		}
 		args = append(args, "--name", req.Name)
 	}
 	if req.Git {
 		args = append(args, "--git")
 	}
+	args = append(args, "--", req.Path)
 
 	output, err := h.runGtCommand(r.Context(), 60*time.Second, args)
 	if err != nil {
@@ -159,8 +187,17 @@ func (h *SetupAPIHandler) handleRigAdd(w http.ResponseWriter, r *http.Request) {
 		h.sendError(w, "Name and gitUrl are required", http.StatusBadRequest)
 		return
 	}
+	if !isValidRigName(req.Name) {
+		h.sendError(w, "Invalid rig name format (alphanumeric and underscores only, no hyphens or dots)", http.StatusBadRequest)
+		return
+	}
+	if !isValidGitURL(req.GitURL) {
+		h.sendError(w, "Git URL must be https://, http://, ssh://, git://, or git@host:path format", http.StatusBadRequest)
+		return
+	}
 
-	args := []string{"rig", "add", req.Name, req.GitURL}
+	// Flags before --, positional args after (consistent with handleInstall/handleIssueCreate).
+	args := []string{"rig", "add", "--", req.Name, req.GitURL}
 
 	output, err := h.runGtCommand(r.Context(), 120*time.Second, args)
 	if err != nil {
@@ -191,30 +228,38 @@ func (h *SetupAPIHandler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Expand ~ to home directory
-	path := req.Path
-	if strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, path[2:])
+	// Expand ~ to home directory (with path cleaning to prevent traversal)
+	path, err := expandHomePath(req.Path)
+	if err != nil {
+		log.Printf("handleLaunch: expandHomePath(%q) failed: %v", req.Path, err)
+		h.sendError(w, "Invalid path", http.StatusBadRequest)
+		return
 	}
 
 	port := req.Port
 	if port == 0 {
 		port = 8080
 	}
-
-	// Find the gt binary (use the one that's currently running)
-	gtBin, err := os.Executable()
-	if err != nil {
-		h.sendError(w, "Cannot find gt binary: "+err.Error(), http.StatusInternalServerError)
+	// Upper bound is 65534 (not 65535) to reserve room for newPort = port + 1
+	if port < 1 || port > 65534 {
+		h.sendError(w, "Port must be between 1 and 65534", http.StatusBadRequest)
 		return
 	}
+
+	// Use PATH lookup for gt binary. Do NOT use os.Executable() here - during
+	// tests it returns the test binary, causing fork bombs when executed.
 
 	// Start new dashboard on a DIFFERENT port first, then we'll tell the browser to go there
 	newPort := port + 1
 
+	// Propagate bind address so the child dashboard listens on the same interface.
+	bind := req.Bind
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+
 	// Start new dashboard process from the workspace directory
-	cmd := exec.Command(gtBin, "dashboard", "--port", fmt.Sprintf("%d", newPort))
+	cmd := exec.Command("gt", "dashboard", "--port", fmt.Sprintf("%d", newPort), "--bind", bind)
 	cmd.Dir = path
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -224,10 +269,16 @@ func (h *SetupAPIHandler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for the new server to be ready
+	// Wait for the new server to be ready.
+	// Use the bind address for the health check; if binding to all interfaces,
+	// probe via localhost since 0.0.0.0 is not directly connectable.
+	probeHost := bind
+	if probeHost == "0.0.0.0" {
+		probeHost = "127.0.0.1"
+	}
 	ready := false
 	for i := 0; i < 30; i++ { // Try for 3 seconds
-		resp, err := http.Get(fmt.Sprintf("http://localhost:%d/api/commands", newPort))
+		resp, err := http.Get(fmt.Sprintf("http://%s:%d/api/commands", probeHost, newPort))
 		if err == nil {
 			_ = resp.Body.Close()
 			ready = true
@@ -241,12 +292,19 @@ func (h *SetupAPIHandler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Build redirect URL using the Host header from the incoming request so the
+	// browser reaches the child dashboard via the same hostname it used for the
+	// parent (works for both localhost and remote/IP access).
+	redirectHost := r.Host
+	if host, _, err := net.SplitHostPort(redirectHost); err == nil {
+		redirectHost = host
+	}
 	// Send success response with the new port to redirect to
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":  true,
 		"message":  fmt.Sprintf("Dashboard launching from %s", path),
-		"redirect": fmt.Sprintf("http://localhost:%d", newPort),
+		"redirect": fmt.Sprintf("http://%s:%d", redirectHost, newPort),
 	})
 }
 
@@ -263,11 +321,14 @@ func (h *SetupAPIHandler) handleCheckWorkspace(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Expand ~ to home directory
-	path := req.Path
-	if strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, path[2:])
+	// Expand ~ to home directory (with path cleaning to prevent traversal)
+	path, err := expandHomePath(req.Path)
+	if err != nil {
+		// Return 200 with Valid:false (not 400) because this is a "check" endpoint
+		// that reports validity status, unlike mutating endpoints that return 400 on bad input.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(CheckWorkspaceResponse{Valid: false, Message: "Invalid path format"})
+		return
 	}
 
 	// Check if mayor/ directory exists (indicates a Gas Town HQ)
@@ -363,8 +424,9 @@ func (h *SetupAPIHandler) sendJSON(w http.ResponseWriter, resp SetupResponse) {
 
 // NewSetupMux creates the HTTP handler for setup mode.
 func NewSetupMux() (http.Handler, error) {
-	setupHandler := NewSetupHandler()
-	apiHandler := NewSetupAPIHandler()
+	csrfToken := generateCSRFToken()
+	setupHandler := NewSetupHandler(csrfToken)
+	apiHandler := NewSetupAPIHandler(csrfToken)
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", apiHandler)
@@ -378,6 +440,7 @@ const setupHTML = `<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="dashboard-token" content="<!--CSRF_TOKEN-->">
     <title>Gas Town Setup</title>
     <style>
         :root {
@@ -772,6 +835,21 @@ const setupHTML = `<!DOCTYPE html>
     </div>
 
     <script>
+        // CSRF protection: inject token into all POST requests
+        (function() {
+            var orig = window.fetch;
+            var meta = document.querySelector('meta[name="dashboard-token"]');
+            var token = meta ? meta.getAttribute('content') : '';
+            window.fetch = function(url, opts) {
+                opts = opts || {};
+                if (opts.method && opts.method.toUpperCase() === 'POST' && token) {
+                    opts.headers = opts.headers || {};
+                    opts.headers['X-Dashboard-Token'] = token;
+                }
+                return orig.call(this, url, opts);
+            };
+        })();
+
         var workspacePath = '';
 
         function showMode(mode) {
@@ -844,7 +922,7 @@ const setupHTML = `<!DOCTYPE html>
             fetch('/api/launch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ path: path, port: 8080 })
+                body: JSON.stringify({ path: path, port: parseInt(window.location.port) || 8080, bind: window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0' })
             })
             .then(function(r) { return r.json(); })
             .then(function(data) {

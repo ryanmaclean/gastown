@@ -4,9 +4,26 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/steveyegge/gastown/internal/style"
 )
+
+func gasTownIgnorePatterns() []string {
+	return []string{
+		".runtime/",
+		".claude/",
+		".opencode/",
+		".logs/",
+		"__pycache__/",
+		"state.json",
+		"CLAUDE.md",
+		"CLAUDE.local.md",
+		"GEMINI.md",
+	}
+}
 
 // CopyOverlay copies files from <rigPath>/.runtime/overlay/ to the destination path.
 // This allows storing gitignored files (like .env) that services need at their root.
@@ -48,7 +65,7 @@ func CopyOverlay(rigPath, destPath string) error {
 
 		if err := copyFilePreserveMode(srcPath, dstPath); err != nil {
 			// Log warning but continue - don't fail spawn for overlay issues
-			fmt.Printf("Warning: could not copy overlay file %s: %v\n", entry.Name(), err)
+			style.PrintWarning("could not copy overlay file %s: %v", entry.Name(), err)
 			continue
 		}
 	}
@@ -61,13 +78,19 @@ func CopyOverlay(rigPath, destPath string) error {
 func EnsureGitignorePatterns(worktreePath string) error {
 	gitignorePath := filepath.Join(worktreePath, ".gitignore")
 
-	// Required patterns for Gas Town worktrees
-	requiredPatterns := []string{
-		".runtime/",
-		".claude/",
-		".logs/",
-		".beads/",
-	}
+	// Required patterns for Gas Town worktrees.
+	// DO NOT add ".beads/" here. Beads manages its own .beads/.gitignore
+	// (created by bd init) which selectively ignores runtime files.
+	// Adding .beads/ here overrides that and breaks bd sync.
+	// This has regressed twice (PR #753 added it, #891 removed it,
+	// #966 re-added it). See overlay_test.go for a regression guard.
+	//
+	// .claude/ is the broad pattern (covers commands/, settings.json, rules/, etc.).
+	// Settings are installed in gastown-managed parent directories via --settings flag,
+	// but Cursor still creates .claude/ inside worktrees at runtime. The narrow
+	// .claude/commands/ pattern missed other Cursor-created files, causing gt done
+	// to fail with "uncommitted changes would be lost" on untracked .claude/ entries.
+	requiredPatterns := gasTownIgnorePatterns()
 
 	// Read existing gitignore content
 	var existingContent string
@@ -78,12 +101,10 @@ func EnsureGitignorePatterns(worktreePath string) error {
 	// Find missing patterns
 	var missing []string
 	for _, pattern := range requiredPatterns {
-		// Check various forms: .runtime, .runtime/, /.runtime, etc.
 		found := false
 		for _, line := range strings.Split(existingContent, "\n") {
 			line = strings.TrimSpace(line)
-			if line == pattern || line == strings.TrimSuffix(pattern, "/") ||
-				line == "/"+pattern || line == "/"+strings.TrimSuffix(pattern, "/") {
+			if matchesGitignorePattern(line, pattern) {
 				found = true
 				break
 			}
@@ -125,6 +146,131 @@ func EnsureGitignorePatterns(worktreePath string) error {
 	return nil
 }
 
+// gasTownLocalExcludePatterns returns the patterns to write to the worktree-local
+// .git/info/exclude file. This is a superset of gasTownIgnorePatterns() and
+// includes .beads/ — which is safe here because .git/info/exclude is per-worktree
+// and never committed to the repo (unlike .gitignore, where .beads/ must NOT appear
+// because Beads manages its own .beads/.gitignore via bd init).
+func gasTownLocalExcludePatterns() []string {
+	patterns := gasTownIgnorePatterns()
+	// .beads/ is excluded from gasTownIgnorePatterns() to avoid breaking bd sync
+	// (see EnsureGitignorePatterns comment). The local exclude file is safe to
+	// include it — it's per-worktree and invisible to `git status` without affecting
+	// the tracked .gitignore (gas-7vg defense-in-depth).
+	return append(patterns, ".beads/")
+}
+
+// EnsureLocalExcludePatterns writes the standard Gas Town ignore patterns to the
+// worktree-local git exclude file so the worktree stays clean without mutating a
+// tracked .gitignore.
+func EnsureLocalExcludePatterns(worktreePath string) error {
+	excludePath, err := gitLocalExcludePath(worktreePath)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0755); err != nil {
+		return fmt.Errorf("creating local exclude dir: %w", err)
+	}
+
+	var existingContent string
+	if data, err := os.ReadFile(excludePath); err == nil {
+		existingContent = string(data)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("reading local exclude: %w", err)
+	}
+
+	var missing []string
+	for _, pattern := range gasTownLocalExcludePatterns() {
+		found := false
+		for _, line := range strings.Split(existingContent, "\n") {
+			line = strings.TrimSpace(line)
+			if matchesGitignorePattern(line, pattern) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, pattern)
+		}
+	}
+
+	if len(missing) == 0 {
+		return nil
+	}
+
+	f, err := os.OpenFile(excludePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("opening local exclude: %w", err)
+	}
+	defer f.Close()
+
+	if existingContent != "" && !strings.HasSuffix(existingContent, "\n") {
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
+	}
+	if existingContent != "" {
+		if _, err := f.WriteString("\n# Gas Town (added by gt)\n"); err != nil {
+			return err
+		}
+	}
+
+	for _, pattern := range missing {
+		if _, err := f.WriteString(pattern + "\n"); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func gitLocalExcludePath(worktreePath string) (string, error) {
+	cmd := exec.Command("git", "-C", worktreePath, "rev-parse", "--git-dir")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("resolving git dir: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+
+	gitDir := strings.TrimSpace(string(out))
+	if gitDir == "" {
+		return "", fmt.Errorf("empty git dir for %s", worktreePath)
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreePath, gitDir)
+	}
+	return filepath.Join(gitDir, "info", "exclude"), nil
+}
+
+// matchesGitignorePattern checks if a gitignore line covers the required pattern.
+// Handles variant forms (with/without trailing slash, leading slash) and recognizes
+// that a broader directory pattern (e.g., ".claude/") covers more specific paths
+// (e.g., ".claude/commands/").
+func matchesGitignorePattern(line, pattern string) bool {
+	// Strip leading slash for comparison
+	normLine := strings.TrimPrefix(line, "/")
+	normPattern := strings.TrimPrefix(pattern, "/")
+
+	// Exact match or trailing-slash variants
+	if normLine == normPattern ||
+		normLine == strings.TrimSuffix(normPattern, "/") ||
+		normLine+"/" == normPattern {
+		return true
+	}
+
+	// A broader directory pattern covers more specific paths underneath it.
+	// e.g., ".claude/" covers ".claude/commands/"
+	if strings.HasSuffix(normLine, "/") && strings.HasPrefix(normPattern, normLine) {
+		return true
+	}
+	// Also handle directory pattern without trailing slash
+	if !strings.Contains(normLine, "/") && strings.HasPrefix(normPattern, normLine+"/") {
+		return true
+	}
+
+	return false
+}
+
 // copyFilePreserveMode copies a file from src to dst, preserving the source file's permissions.
 func copyFilePreserveMode(src, dst string) error {
 	// Get source file info for permissions
@@ -145,11 +291,17 @@ func copyFilePreserveMode(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("create destination: %w", err)
 	}
-	defer dstFile.Close()
 
 	// Copy contents
 	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		dstFile.Close()
 		return fmt.Errorf("copy contents: %w", err)
+	}
+
+	// Explicitly check Close() — on many filesystems, buffered data is flushed
+	// at Close() time, so a full-disk error surfaces here, not during Write.
+	if err := dstFile.Close(); err != nil {
+		return fmt.Errorf("closing destination: %w", err)
 	}
 
 	return nil

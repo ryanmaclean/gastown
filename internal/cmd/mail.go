@@ -16,6 +16,9 @@ var (
 	mailType          string
 	mailReplyTo       string
 	mailNotify        bool
+	mailNoNotify      bool // Suppress auto-nudge notification to recipient
+	mailTo            string   // --to flag (alternative to positional arg)
+	mailFrom          string   // --from flag (override sender, for relay/bridge use)
 	mailSendSelf      bool
 	mailCC            []string // CC recipients
 	mailInboxJSON     bool
@@ -29,6 +32,7 @@ var (
 	mailThreadJSON    bool
 	mailReplySubject  string
 	mailReplyMessage  string
+	mailStdin         bool // Read message body from stdin
 
 	// Search flags
 	mailSearchFrom    string
@@ -49,10 +53,11 @@ var (
 )
 
 var mailCmd = &cobra.Command{
-	Use:     "mail",
-	GroupID: GroupComm,
-	Short:   "Agent messaging system",
-	RunE:    requireSubcommand,
+	Use:         "mail",
+	GroupID:     GroupComm,
+	Annotations: map[string]string{AnnotationPolecatSafe: "true"},
+	Short:       "Agent messaging system",
+	RunE:        requireSubcommand,
 	Long: `Send and receive messages between agents.
 
 The mail system allows Mayor, polecats, and the Refinery to communicate.
@@ -102,7 +107,7 @@ Addresses:
   <rig>/           - Broadcast to a rig
   list:<name>      - Send to a mailing list (fans out to all members)
 
-Mailing lists are defined in ~/gt/config/messaging.json and allow
+Mailing lists are defined in <town-root>/config/messaging.json and allow
 sending to multiple recipients at once. Each recipient gets their
 own copy of the message.
 
@@ -130,7 +135,12 @@ Examples:
   gt mail send mayor/ -s "Re: Status" -m "Done" --reply-to msg-abc123
   gt mail send --self -s "Handoff" -m "Context for next session"
   gt mail send greenplace/Toast -s "Update" -m "Progress report" --cc overseer
-  gt mail send list:oncall -s "Alert" -m "System down"`,
+  gt mail send list:oncall -s "Alert" -m "System down"
+
+  # Read body from stdin (avoids shell quoting issues):
+  gt mail send mayor/ -s "Update" --stdin <<'BODY'
+  Message with 'quotes' and "quotes" and $variables.
+  BODY`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runMailSend,
 }
@@ -169,9 +179,10 @@ Examples:
   gt mail read hq-abc123    # Read by message ID
   gt mail read 3            # Read the 3rd message in inbox
 
+Use 'gt mail inbox' to list messages and their IDs.
 Use 'gt mail mark-read' to mark messages as read.`,
 	Aliases: []string{"show"},
-	Args:    cobra.ExactArgs(1),
+	Args:    cobra.MaximumNArgs(1),
 	RunE:    runMailRead,
 }
 
@@ -219,8 +230,12 @@ Examples:
 	RunE: runMailArchive,
 }
 
+var (
+	mailMarkReadAll bool
+)
+
 var mailMarkReadCmd = &cobra.Command{
-	Use:     "mark-read <message-id> [message-id...]",
+	Use:     "mark-read [message-id...]",
 	Aliases: []string{"ack"},
 	Short:   "Mark messages as read without archiving",
 	Long: `Mark one or more messages as read without removing them from inbox.
@@ -228,13 +243,12 @@ var mailMarkReadCmd = &cobra.Command{
 This adds a 'read' label to the message, which is reflected in the inbox display.
 The message remains in your inbox (unlike archive which closes/removes it).
 
-Use case: You've read a message but want to keep it visible in your inbox
-for reference or follow-up.
+Use --all to mark all unread messages as read (silences hook re-notifications).
 
 Examples:
   gt mail mark-read hq-abc123
-  gt mail mark-read hq-abc123 hq-def456`,
-	Args: cobra.MinimumNArgs(1),
+  gt mail mark-read hq-abc123 hq-def456
+  gt mail mark-read --all`,
 	RunE: runMailMarkRead,
 }
 
@@ -420,7 +434,7 @@ SYNTAX:
   gt mail announces              # List all announce channels
   gt mail announces <channel>    # Read messages from a channel
 
-Announce channels are bulletin boards defined in ~/gt/config/messaging.json.
+Announce channels are bulletin boards defined in <town-root>/config/messaging.json.
 Messages are broadcast to readers and persist until retention limit is reached.
 Unlike regular mail, announce messages are NOT removed when read.
 
@@ -448,14 +462,19 @@ func init() {
 	mailSendCmd.Flags().StringVarP(&mailSubject, "subject", "s", "", "Message subject (required)")
 	mailSendCmd.Flags().StringVarP(&mailBody, "message", "m", "", "Message body")
 	mailSendCmd.Flags().StringVar(&mailBody, "body", "", "Alias for --message")
+	mailSendCmd.Flags().BoolVar(&mailStdin, "stdin", false, "Read message body from stdin (avoids shell quoting issues)")
 	mailSendCmd.Flags().IntVar(&mailPriority, "priority", 2, "Message priority (0=urgent, 1=high, 2=normal, 3=low, 4=backlog)")
 	mailSendCmd.Flags().BoolVar(&mailUrgent, "urgent", false, "Set priority=0 (urgent)")
 	mailSendCmd.Flags().StringVar(&mailType, "type", "notification", "Message type (task, scavenge, notification, reply)")
 	mailSendCmd.Flags().StringVar(&mailReplyTo, "reply-to", "", "Message ID this is replying to")
-	mailSendCmd.Flags().BoolVarP(&mailNotify, "notify", "n", false, "Send tmux notification to recipient")
+	mailSendCmd.Flags().BoolVarP(&mailNotify, "notify", "n", false, "Bump priority to high (notification is automatic; use --no-notify to suppress)")
+	mailSendCmd.Flags().BoolVar(&mailNoNotify, "no-notify", false, "Suppress auto-nudge notification to recipient")
+	mailSendCmd.MarkFlagsMutuallyExclusive("notify", "no-notify")
 	mailSendCmd.Flags().BoolVar(&mailPinned, "pinned", false, "Pin message (for handoff context that persists)")
 	mailSendCmd.Flags().BoolVar(&mailWisp, "wisp", true, "Send as wisp (ephemeral, default)")
 	mailSendCmd.Flags().BoolVar(&mailPermanent, "permanent", false, "Send as permanent (not ephemeral, synced to remote)")
+	mailSendCmd.Flags().StringVar(&mailTo, "to", "", "Recipient address (alternative to positional argument)")
+	mailSendCmd.Flags().StringVar(&mailFrom, "from", "", "Override sender address (for relay/bridge use)")
 	mailSendCmd.Flags().BoolVar(&mailSendSelf, "self", false, "Send to self (auto-detect from cwd)")
 	mailSendCmd.Flags().StringArrayVar(&mailCC, "cc", nil, "CC recipients (can be used multiple times)")
 	_ = mailSendCmd.MarkFlagRequired("subject") // cobra flags: error only at runtime if missing
@@ -508,6 +527,7 @@ func init() {
 	mailCmd.AddCommand(mailPeekCmd)
 	mailCmd.AddCommand(mailDeleteCmd)
 	mailCmd.AddCommand(mailArchiveCmd)
+	mailMarkReadCmd.Flags().BoolVar(&mailMarkReadAll, "all", false, "Mark all unread messages as read")
 	mailCmd.AddCommand(mailMarkReadCmd)
 	mailCmd.AddCommand(mailMarkUnreadCmd)
 	mailCmd.AddCommand(mailCheckCmd)
@@ -518,6 +538,7 @@ func init() {
 	mailCmd.AddCommand(mailClearCmd)
 	mailCmd.AddCommand(mailSearchCmd)
 	mailCmd.AddCommand(mailAnnouncesCmd)
+	mailCmd.AddCommand(mailDrainCmd)
 
 	rootCmd.AddCommand(mailCmd)
 }

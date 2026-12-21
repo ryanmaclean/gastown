@@ -1,17 +1,22 @@
 package cmd
 
 import (
-	"github.com/steveyegge/gastown/internal/cli"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/cli"
 	"github.com/steveyegge/gastown/internal/events"
+	"github.com/steveyegge/gastown/internal/formula"
 	"github.com/steveyegge/gastown/internal/style"
+	"github.com/steveyegge/gastown/internal/telemetry"
 	"github.com/steveyegge/gastown/internal/tmux"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
@@ -49,21 +54,229 @@ func trimJSONForError(jsonOutput []byte) string {
 	return s
 }
 
+func cleanupFailedDogFormulaWisp(wispRootID, formulaWorkDir string) error {
+	return closeFormulaWisp(wispRootID, formulaWorkDir, "burned: dog session start failed")
+}
+
+func cleanupStaleDogFormulaWisp(wispRootID, formulaWorkDir string) error {
+	return closeFormulaWisp(wispRootID, formulaWorkDir, "burned: stale dog formula hook replaced")
+}
+
+func closeFormulaWisp(wispRootID, formulaWorkDir, reason string) error {
+	if wispRootID == "" {
+		return nil
+	}
+	bd := beads.New(formulaWorkDir)
+	if _, err := forceCloseDescendants(bd, wispRootID); err != nil {
+		return fmt.Errorf("force-close descendants: %w", err)
+	}
+	if err := bd.ForceCloseWithReason(reason, wispRootID); err != nil {
+		return fmt.Errorf("force-close formula wisp: %w", err)
+	}
+	return nil
+}
+
+var cleanupFailedDogFormulaWispFn = cleanupFailedDogFormulaWisp
+var cleanupStaleDogFormulaWispFn = cleanupStaleDogFormulaWisp
+
+func cleanupDelayedDogFormulaFailure(currentErr error, delayedDogInfo *DogDispatchInfo, wispRootID, formulaWorkDir string) error {
+	var cleanupErr error
+	if wispRootID != "" {
+		if err := cleanupFailedDogFormulaWispFn(wispRootID, formulaWorkDir); err != nil {
+			cleanupErr = fmt.Errorf("cleaning failed dog formula wisp %s: %w", wispRootID, err)
+		}
+	}
+	if err := delayedDogInfo.clearWorkIfMatches(); err != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("clearing failed dog assignment: %w", err))
+	}
+	if cleanupErr == nil {
+		return currentErr
+	}
+	if currentErr == nil {
+		return cleanupErr
+	}
+	return errors.Join(currentErr, cleanupErr)
+}
+
+func formulaSlingPrompt(formulaName string) string {
+	if slingArgs != "" {
+		return fmt.Sprintf("Formula %s slung. Args: %s. Run `"+cli.Name()+" hook` to see your hook, then execute using these args.", formulaName, slingArgs)
+	}
+	return fmt.Sprintf("Formula %s slung. Run `"+cli.Name()+" hook` to see your hook, then execute the steps.", formulaName)
+}
+
+func nudgeFormulaDog(delayedDogInfo *DogDispatchInfo, prompt string) {
+	dogSession := fmt.Sprintf("hq-dog-%s", delayedDogInfo.DogName)
+	t := tmux.NewTmux()
+	if err := t.NudgeSession(dogSession, prompt); err != nil {
+		fmt.Printf("%s Could not nudge dog %s: %v (will discover work via gt prime)\n",
+			style.Dim.Render("○"), delayedDogInfo.DogName, err)
+	} else {
+		fmt.Printf("%s Nudged dog %s\n", style.Bold.Render("▶"), delayedDogInfo.DogName)
+	}
+}
+
+// findHookedFormulaSingleton returns the existing hooked bead for an assignee
+// when that bead already carries the same attached_formula metadata.
+func findHookedFormulaSingleton(workDir, targetAgent, formulaName string) (*beads.Issue, error) {
+	if workDir == "" || targetAgent == "" || formulaName == "" {
+		return nil, nil
+	}
+
+	b := beads.New(workDir)
+	hookedBeads, err := b.List(beads.ListOptions{
+		Status:    beads.StatusHooked,
+		Assignee:  targetAgent,
+		Priority:  -1,
+		Ephemeral: true,
+		Limit:     0,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return newestHookedFormula(hookedBeads, formulaName), nil
+}
+
+func newestHookedFormula(hookedBeads []*beads.Issue, formulaName string) *beads.Issue {
+	var newest *beads.Issue
+	var newestAt time.Time
+	var newestHasAt bool
+	for _, bead := range hookedBeads {
+		fields := beads.ParseAttachmentFields(bead)
+		if fields == nil || fields.AttachedFormula != formulaName {
+			continue
+		}
+		attachedAt, hasAttachedAt := attachmentTime(fields)
+		if newerAttachment(newest == nil, attachedAt, hasAttachedAt, newestAt, newestHasAt) {
+			newest = bead
+			newestAt = attachedAt
+			newestHasAt = hasAttachedAt
+		}
+	}
+	return newest
+}
+
+var findHookedFormulaSingletonFn = findHookedFormulaSingleton
+
+func findHookedFormulaForDogPool(workDir, formulaName string, reusableDog func(*beads.Issue, string) bool) (*beads.Issue, string, error) {
+	if workDir == "" || formulaName == "" {
+		return nil, "", nil
+	}
+
+	b := beads.New(workDir)
+	hookedBeads, err := b.List(beads.ListOptions{
+		Status:    beads.StatusHooked,
+		Priority:  -1,
+		Ephemeral: true,
+		Limit:     0,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	bead, dogName := reusableHookedDogFormula(hookedBeads, formulaName, reusableDog)
+	return bead, dogName, nil
+}
+
+func reusableHookedDogFormula(hookedBeads []*beads.Issue, formulaName string, reusableDog func(*beads.Issue, string) bool) (*beads.Issue, string) {
+	const dogAssigneePrefix = "deacon/dogs/"
+	var newest *beads.Issue
+	var newestDogName string
+	var newestAt time.Time
+	var newestHasAt bool
+	for _, bead := range hookedBeads {
+		if !strings.HasPrefix(bead.Assignee, dogAssigneePrefix) {
+			continue
+		}
+		dogName := strings.TrimPrefix(bead.Assignee, dogAssigneePrefix)
+		if dogName == "" || strings.Contains(dogName, "/") {
+			continue
+		}
+		fields := beads.ParseAttachmentFields(bead)
+		if fields == nil || fields.AttachedFormula != formulaName {
+			continue
+		}
+		if reusableDog != nil && !reusableDog(bead, dogName) {
+			continue
+		}
+		attachedAt, hasAttachedAt := attachmentTime(fields)
+		if newerAttachment(newest == nil, attachedAt, hasAttachedAt, newestAt, newestHasAt) {
+			newest = bead
+			newestDogName = dogName
+			newestAt = attachedAt
+			newestHasAt = hasAttachedAt
+		}
+	}
+
+	return newest, newestDogName
+}
+
+func attachmentTime(fields *beads.AttachmentFields) (time.Time, bool) {
+	if fields == nil || fields.AttachedAt == "" {
+		return time.Time{}, false
+	}
+	attachedAt, err := time.Parse(time.RFC3339Nano, fields.AttachedAt)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return attachedAt, true
+}
+
+func newerAttachment(noCurrent bool, candidate time.Time, candidateOK bool, current time.Time, currentOK bool) bool {
+	if noCurrent {
+		return true
+	}
+	if candidateOK != currentOK {
+		return candidateOK
+	}
+	return candidateOK && candidate.After(current)
+}
+
+func shouldReuseExistingFormula(existing *beads.Issue, delayedDogInfo *DogDispatchInfo, force bool) bool {
+	if existing == nil || force {
+		return false
+	}
+	if delayedDogInfo == nil {
+		return true
+	}
+	if delayedDogInfo.ownsWork {
+		return false
+	}
+	return delayedDogInfo.worksOnHook(existing)
+}
+
 // verifyFormulaExists checks that the formula exists using bd formula show.
 // Formulas are TOML files (.formula.toml).
-// Uses --no-daemon with --allow-stale for consistency with verifyBeadExists.
-func verifyFormulaExists(formulaName string) error {
+// Requests stale-read compatibility for consistency with verifyBeadExists.
+func verifyFormulaExists(formulaName, workDir, townRoot string) error {
+	if workDir == "" {
+		workDir = townRoot
+	}
 	// Try bd formula show (handles all formula file formats)
-	// Use Output() instead of Run() to detect bd --no-daemon exit 0 bug:
-	// when formula not found, --no-daemon may exit 0 but produce empty stdout.
-	cmd := exec.Command("bd", "--no-daemon", "formula", "show", formulaName, "--allow-stale")
-	if out, err := cmd.Output(); err == nil && len(out) > 0 {
+	// Use Output() instead of Run() to detect bd exit 0 bug:
+	// when formula not found, bd may exit 0 but produce empty stdout.
+	// Stderr discarded — first attempt may fail expectedly (retry with mol- prefix).
+	if out, err := BdCmd("formula", "show", formulaName).
+		AllowStale().
+		Dir(workDir).
+		WithGTRoot(townRoot).
+		Stderr(io.Discard).Output(); err == nil && len(out) > 0 {
 		return nil
 	}
 
 	// Try with mol- prefix
-	cmd = exec.Command("bd", "--no-daemon", "formula", "show", "mol-"+formulaName, "--allow-stale")
-	if out, err := cmd.Output(); err == nil && len(out) > 0 {
+	if out, err := BdCmd("formula", "show", "mol-"+formulaName).
+		AllowStale().
+		Dir(workDir).
+		WithGTRoot(townRoot).
+		Stderr(io.Discard).Output(); err == nil && len(out) > 0 {
+		return nil
+	}
+	if _, err := formula.GetEmbeddedFormulaContent(formulaName); err == nil {
+		return nil
+	}
+	if _, err := formula.GetEmbeddedFormulaContent("mol-" + formulaName); err == nil {
 		return nil
 	}
 
@@ -72,7 +285,7 @@ func verifyFormulaExists(formulaName string) error {
 
 // runSlingFormula handles standalone formula slinging.
 // Flow: cook → wisp → attach to hook → nudge
-func runSlingFormula(args []string) error {
+func runSlingFormula(ctx context.Context, args []string) (err error) {
 	formulaName := args[0]
 
 	// Get town root early - needed for BEADS_DIR when running bd commands
@@ -82,103 +295,82 @@ func runSlingFormula(args []string) error {
 	}
 	townBeadsDir := filepath.Join(townRoot, ".beads")
 
-	// Determine target (self or specified)
+	// Resolve target using shared dispatch logic
 	var target string
 	if len(args) > 1 {
 		target = args[1]
 	}
-
-	// Resolve target agent and pane
-	var targetAgent string
-	var targetPane string
-	var delayedDogInfo *DogDispatchInfo // For delayed session start after hook is set
-	var formulaWorkDir string            // Working directory for bd cook/wisp (routes to correct rig beads)
-	var isSelfSling bool                 // True if slinging to self (skip nudge - agent already knows)
-
-	if target != "" {
-		// Resolve "." to current agent identity (like git's "." meaning current directory)
-		if target == "." {
-			targetAgent, targetPane, formulaWorkDir, err = resolveSelfTarget()
-			if err != nil {
-				return fmt.Errorf("resolving self for '.' target: %w", err)
-			}
-			isSelfSling = true
-		} else if dogName, isDog := IsDogTarget(target); isDog {
-			if slingDryRun {
-				if dogName == "" {
-					fmt.Printf("Would dispatch to idle dog in kennel\n")
-				} else {
-					fmt.Printf("Would dispatch to dog '%s'\n", dogName)
-				}
-				targetAgent = fmt.Sprintf("deacon/dogs/%s", dogName)
-				if dogName == "" {
-					targetAgent = "deacon/dogs/<idle>"
-				}
-				targetPane = "<dog-pane>"
-			} else {
-				// Dispatch to dog with delayed session start
-				// Session starts after hook is set to avoid race condition
-				dispatchOpts := DogDispatchOptions{
-					Create:            slingCreate,
-					WorkDesc:          formulaName,
-					DelaySessionStart: true,
-				}
-				dispatchInfo, dispatchErr := DispatchToDog(dogName, dispatchOpts)
-				if dispatchErr != nil {
-					return fmt.Errorf("dispatching to dog: %w", dispatchErr)
-				}
-				targetAgent = dispatchInfo.AgentID
-				delayedDogInfo = dispatchInfo // Store for later session start
-				fmt.Printf("Dispatched to dog %s (session start delayed)\n", dispatchInfo.DogName)
-			}
-		} else if rigName, isRig := IsRigName(target); isRig {
-			// Check if target is a rig name (auto-spawn polecat)
-			if slingDryRun {
-				// Dry run - just indicate what would happen
-				fmt.Printf("Would spawn fresh polecat in rig '%s'\n", rigName)
-				targetAgent = fmt.Sprintf("%s/polecats/<new>", rigName)
-				targetPane = "<new-pane>"
-			} else {
-				// Spawn a fresh polecat in the rig
-				fmt.Printf("Target is rig '%s', spawning fresh polecat...\n", rigName)
-				spawnOpts := SlingSpawnOptions{
-					Force:   slingForce,
-					Account: slingAccount,
-					Create:  slingCreate,
-					Agent:   slingAgent,
-				}
-				spawnInfo, spawnErr := SpawnPolecatForSling(rigName, spawnOpts)
-				if spawnErr != nil {
-					return fmt.Errorf("spawning polecat: %w", spawnErr)
-				}
-				targetAgent = spawnInfo.AgentID()
-				targetPane = spawnInfo.Pane
-				formulaWorkDir = spawnInfo.ClonePath // Route bd commands to rig beads
-
-				// Wake witness and refinery to monitor the new polecat (G11: skip if --no-boot)
-				if !slingNoBoot {
-					wakeRigAgents(rigName)
-				}
-			}
-		} else {
-			// Slinging to an existing agent
-			targetAgent, targetPane, formulaWorkDir, err = resolveTargetAgent(target)
-			if err != nil {
-				return fmt.Errorf("resolving target: %w", err)
-			}
+	var admission *polecatAdmissionHandle
+	if !slingDryRun && target != "" {
+		admissionRig := ""
+		if rigName, isRig := IsRigName(target); isRig {
+			admissionRig = rigName
 		}
-	} else {
-		// Slinging to self
-		targetAgent, targetPane, formulaWorkDir, err = resolveSelfTarget()
-		if err != nil {
-			return err
+		if admissionRig != "" {
+			admission, _, err = acquirePolecatAdmissionFn(townRoot, admissionRig, formulaName, "formula")
+			if err != nil {
+				return err
+			}
+			defer admission.Release()
 		}
-		isSelfSling = true
 	}
+	if !slingDryRun {
+		if dogName, isDog := IsDogTarget(target); isDog && dogName == "" {
+			poolUnlock, poolLockErr := tryAcquireSlingAssigneeLock(townRoot, "deacon/dogs")
+			if poolLockErr != nil {
+				return fmt.Errorf("serializing dog-pool formula sling for %s: %w", formulaName, poolLockErr)
+			}
+			defer poolUnlock()
+		}
+	}
+	resolved, err := resolveTarget(target, ResolveTargetOptions{
+		DryRun:               slingDryRun,
+		Force:                slingForce,
+		Create:               slingCreate,
+		Account:              slingAccount,
+		Agent:                slingAgent,
+		NoBoot:               slingNoBoot,
+		WorkDesc:             formulaName,
+		TownRoot:             townRoot,
+		SkipPolecatAdmission: admission != nil,
+	})
+	if err != nil {
+		return err
+	}
+	targetAgent := resolved.Agent
+	targetPane := resolved.Pane
+	formulaWorkDir := resolved.WorkDir
+	delayedDogInfo := resolved.DelayedDogInfo
+	isSelfSling := resolved.IsSelfSling
 
 	fmt.Printf("%s Slinging formula %s to %s...\n", style.Bold.Render("🎯"), formulaName, targetAgent)
 
+	rollbackSpawned := func(beadID string) {
+		if resolved.NewPolecatInfo == nil {
+			return
+		}
+		fmt.Printf("%s Rolling back spawned polecat %s...\n", style.Warning.Render("⚠"), resolved.NewPolecatInfo.PolecatName)
+		rollbackSlingArtifactsFn(resolved.NewPolecatInfo, beadID, formulaWorkDir, "")
+	}
+
+	// Resolve working directory for bd commands (routes to correct rig beads)
+	// Fall back to townRoot (HQ beads) if no specific rig directory was determined
+	if formulaWorkDir == "" {
+		formulaWorkDir = townRoot
+	}
+
+	var wispRootID string
+
 	if slingDryRun {
+		existing, err := findHookedFormulaSingletonFn(formulaWorkDir, targetAgent, formulaName)
+		if err != nil {
+			return fmt.Errorf("checking existing hooked formulas for %s: %w", targetAgent, err)
+		}
+		if existing != nil && !slingForce {
+			fmt.Printf("Would reuse existing formula %s on %s via %s\n", formulaName, targetAgent, existing.ID)
+			return nil
+		}
+
 		fmt.Printf("Would cook formula: %s\n", formulaName)
 		fmt.Printf("Would create wisp and pin to: %s\n", targetAgent)
 		for _, v := range slingVars {
@@ -188,54 +380,130 @@ func runSlingFormula(args []string) error {
 		return nil
 	}
 
-	// Resolve working directory for bd commands (routes to correct rig beads)
-	// Fall back to townRoot (HQ beads) if no specific rig directory was determined
-	if formulaWorkDir == "" {
-		formulaWorkDir = townRoot
+	delayedDogComplete := false
+	// Serialize standalone formula slings per assignee so same-formula retries
+	// and handoffs cannot create duplicate hooked wisps for one target.
+	assigneeUnlock, assigneeLockErr := tryAcquireSlingAssigneeLock(townRoot, targetAgent)
+	if assigneeLockErr != nil {
+		lockErr := fmt.Errorf("serializing formula sling for %s: %w", targetAgent, assigneeLockErr)
+		if delayedDogInfo == nil {
+			return lockErr
+		}
+		if clearErr := delayedDogInfo.clearWorkIfMatches(); clearErr != nil {
+			return errors.Join(lockErr, fmt.Errorf("clearing failed dog assignment: %w", clearErr))
+		}
+		return lockErr
+	}
+	defer assigneeUnlock()
+	defer func() {
+		if delayedDogInfo == nil || delayedDogComplete {
+			return
+		}
+		if err == nil && wispRootID == "" {
+			return
+		}
+		err = cleanupDelayedDogFormulaFailure(err, delayedDogInfo, wispRootID, formulaWorkDir)
+	}()
+	mode := ""
+	if slingRalph {
+		mode = "ralph"
+	}
+
+	existing, err := findHookedFormulaSingletonFn(formulaWorkDir, targetAgent, formulaName)
+	if err != nil {
+		return fmt.Errorf("checking existing hooked formulas for %s: %w", targetAgent, err)
+	}
+	if shouldReuseExistingFormula(existing, delayedDogInfo, slingForce) {
+		existingMode := ""
+		if fields := beads.ParseAttachmentFields(existing); fields != nil {
+			existingMode = fields.Mode
+		}
+		if existingMode != mode {
+			if err := storeFieldsInBeadFromTownRoot(townRoot, existing.ID, beadFieldUpdates{Mode: &mode}); err != nil {
+				return fmt.Errorf("updating existing formula mode: %w", err)
+			}
+			if mode != "" || existingMode != "" {
+				updateAgentMode(targetAgent, mode, "", townBeadsDir)
+			}
+		}
+		fmt.Printf("%s Formula %s already hooked to %s via %s, no-op\n",
+			style.Dim.Render("○"), formulaName, targetAgent, existing.ID)
+		if delayedDogInfo != nil {
+			if _, err := delayedDogInfo.StartDelayedSession(); err != nil {
+				return fmt.Errorf("starting delayed dog session for existing formula: %w", err)
+			}
+			delayedDogComplete = true
+			if os.Getenv("GT_TEST_NO_NUDGE") == "" {
+				nudgeFormulaDog(delayedDogInfo, formulaSlingPrompt(formulaName))
+			}
+		}
+		return nil
+	}
+	if delayedDogInfo != nil && !delayedDogInfo.ownsWork {
+		return fmt.Errorf("dog formula reuse became stale before hook verification; retry dispatch")
+	}
+	if existing != nil && !slingForce && delayedDogInfo != nil && delayedDogInfo.ownsWork {
+		if err := cleanupStaleDogFormulaWispFn(existing.ID, formulaWorkDir); err != nil {
+			return fmt.Errorf("cleaning stale dog formula wisp %s: %w", existing.ID, err)
+		}
+	}
+	if admission == nil && strings.Contains(targetAgent, "/polecats/") {
+		parts := strings.Split(targetAgent, "/")
+		if len(parts) >= 3 {
+			admission, _, err = acquirePolecatAdmissionFn(townRoot, parts[0], formulaName, "formula")
+			if err != nil {
+				return err
+			}
+			defer admission.Release()
+		}
 	}
 
 	// Step 1: Cook the formula (ensures proto exists)
 	fmt.Printf("  Cooking formula...\n")
-	cookArgs := []string{"--no-daemon", "cook", formulaName}
-	cookCmd := exec.Command("bd", cookArgs...)
-	cookCmd.Dir = formulaWorkDir
-	cookCmd.Stderr = os.Stderr
-	if err := cookCmd.Run(); err != nil {
+	if err := BdCmd("cook", formulaName).
+		Dir(formulaWorkDir).
+		WithGTRoot(townRoot).
+		Run(); err != nil {
+		telemetry.RecordMolCook(ctx, formulaName, err)
+		rollbackSpawned("")
 		return fmt.Errorf("cooking formula: %w", err)
 	}
+	telemetry.RecordMolCook(ctx, formulaName, nil)
 
 	// Step 2: Create wisp instance (ephemeral)
 	fmt.Printf("  Creating wisp...\n")
-	wispArgs := []string{"--no-daemon", "mol", "wisp", formulaName}
+	wispArgs := []string{"mol", "wisp", formulaName}
 	for _, v := range slingVars {
 		wispArgs = append(wispArgs, "--var", v)
 	}
 	wispArgs = append(wispArgs, "--json")
 
-	wispCmd := exec.Command("bd", wispArgs...)
-	wispCmd.Dir = formulaWorkDir
-	wispCmd.Stderr = os.Stderr // Show wisp errors to user
-	wispOut, err := wispCmd.Output()
+	wispOut, err := BdCmd(wispArgs...).
+		Dir(formulaWorkDir).
+		WithAutoCommit().
+		WithGTRoot(townRoot).
+		Output()
 	if err != nil {
+		rollbackSpawned("")
 		return fmt.Errorf("creating wisp: %w", err)
 	}
 
 	// Parse wisp output to get the root ID
-	wispRootID, err := parseWispIDFromJSON(wispOut)
+	wispRootID, err = parseWispIDFromJSON(wispOut)
 	if err != nil {
+		telemetry.RecordMolWisp(ctx, formulaName, "", "", err)
+		rollbackSpawned("")
 		return fmt.Errorf("parsing wisp output: %w", err)
 	}
+	telemetry.RecordMolWisp(ctx, formulaName, wispRootID, "", nil)
 
 	fmt.Printf("%s Wisp created: %s\n", style.Bold.Render("✓"), wispRootID)
-	attachedMoleculeID := wispRootID
 
-	// Step 3: Hook the wisp bead using bd update.
-	// See: https://github.com/steveyegge/gastown/issues/148
-	hookCmd := exec.Command("bd", "--no-daemon", "update", wispRootID, "--status=hooked", "--assignee="+targetAgent)
-	hookCmd.Dir = beads.ResolveHookDir(townRoot, wispRootID, "")
-	hookCmd.Stderr = os.Stderr
-	if err := hookCmd.Run(); err != nil {
-		return fmt.Errorf("hooking wisp bead: %w", err)
+	// Step 3: Hook the wisp bead with retry and verification.
+	// See: https://github.com/steveyegge/gastown/issues/148.
+	hookDir := beads.ResolveHookDir(townRoot, wispRootID, "")
+	if err := hookBeadWithRetryFn(wispRootID, targetAgent, hookDir); err != nil {
+		return err
 	}
 	fmt.Printf("%s Attached to hook (status=hooked)\n", style.Bold.Render("✓"))
 
@@ -249,27 +517,26 @@ func runSlingFormula(args []string) error {
 	// Note: formula slinging uses town root as workDir (no polecat-specific path)
 	updateAgentHookBead(targetAgent, wispRootID, "", townBeadsDir)
 
-	// Store dispatcher in bead description (enables completion notification to dispatcher)
-	if err := storeDispatcherInBead(wispRootID, actor); err != nil {
-		// Warn but don't fail - polecat will still complete work
-		fmt.Printf("%s Could not store dispatcher in bead: %v\n", style.Dim.Render("Warning:"), err)
+	// Store all attachment fields in a single read-modify-write cycle.
+	// NOTE: For standalone formula sling, the wisp IS the work - do NOT store
+	// attached_molecule as a self-reference (the wisp's own ID pointing to itself
+	// is meaningless). attached_molecule is only meaningful when a formula-on-bead
+	// creates a wisp that's bonded to a separate base bead.
+	fieldUpdates := beadFieldUpdates{
+		Dispatcher:      actor,
+		Args:            slingArgs,
+		Vars:            append([]string(nil), slingVars...),
+		AttachedFormula: formulaName,
+		Mode:            &mode,
+		FormulaVars:     strings.Join(slingVars, "\n"),
 	}
-
-	// Store args in wisp bead if provided (no-tmux mode: beads as data plane)
-	if slingArgs != "" {
-		if err := storeArgsInBead(wispRootID, slingArgs); err != nil {
-			fmt.Printf("%s Could not store args in bead: %v\n", style.Dim.Render("Warning:"), err)
-		} else {
-			fmt.Printf("%s Args stored in bead (durable)\n", style.Bold.Render("✓"))
-		}
+	if err := storeFieldsInBeadFromTownRoot(townRoot, wispRootID, fieldUpdates); err != nil {
+		fmt.Printf("%s Could not store fields in bead: %v\n", style.Dim.Render("Warning:"), err)
+	} else if slingArgs != "" {
+		fmt.Printf("%s Args stored in bead (durable)\n", style.Bold.Render("✓"))
 	}
-
-	// Record the attached molecule after other description updates to avoid overwrite.
-	if attachedMoleculeID != "" {
-		if err := storeAttachedMoleculeInBead(wispRootID, attachedMoleculeID); err != nil {
-			// Warn but don't fail - polecat can still work through steps
-			fmt.Printf("%s Could not store attached_molecule: %v\n", style.Dim.Render("Warning:"), err)
-		}
+	if mode != "" {
+		updateAgentMode(targetAgent, mode, "", townBeadsDir)
 	}
 
 	// Start delayed dog session now that hook is set
@@ -278,6 +545,19 @@ func runSlingFormula(args []string) error {
 		pane, err := delayedDogInfo.StartDelayedSession()
 		if err != nil {
 			return fmt.Errorf("starting delayed dog session: %w", err)
+		}
+		delayedDogComplete = true
+		targetPane = pane
+	}
+
+	// Start spawned polecat session now that hook is set.
+	// This ensures polecat sees the wisp when gt prime runs on session start.
+	if resolved.NewPolecatInfo != nil {
+		pane, err := resolved.NewPolecatInfo.StartSession()
+		if err != nil {
+			// Rollback: unhook wisp, delete Dolt branch, clean up polecat worktree/agent bead
+			rollbackSlingArtifactsFn(resolved.NewPolecatInfo, wispRootID, "", "")
+			return fmt.Errorf("starting polecat session: %w", err)
 		}
 		targetPane = pane
 	}
@@ -289,22 +569,28 @@ func runSlingFormula(args []string) error {
 		fmt.Printf("%s Self-sling: work hooked, will process on next turn\n", style.Dim.Render("○"))
 		return nil
 	}
-	if targetPane == "" {
-		fmt.Printf("%s No pane to nudge (agent will discover work via gt prime)\n", style.Dim.Render("○"))
-		return nil
-	}
 
 	// Skip nudge during tests to prevent agent self-interruption
 	if os.Getenv("GT_TEST_NO_NUDGE") != "" {
 		return nil
 	}
 
-	var prompt string
-	if slingArgs != "" {
-		prompt = fmt.Sprintf("Formula %s slung. Args: %s. Run `" + cli.Name() + " hook` to see your hook, then execute using these args.", formulaName, slingArgs)
-	} else {
-		prompt = fmt.Sprintf("Formula %s slung. Run `" + cli.Name() + " hook` to see your hook, then execute the steps.", formulaName)
+	prompt := formulaSlingPrompt(formulaName)
+
+	// Dog sessions need a nudge sent to their session (not to the bare pane ID
+	// from StartDelayedSession, which is ambiguous on platforms where tmux pane
+	// IDs are not globally unique). Use NudgeSession which qualifies the target
+	// with the session name. (gt-etc)
+	if delayedDogInfo != nil {
+		nudgeFormulaDog(delayedDogInfo, prompt)
+		return nil
 	}
+
+	if targetPane == "" {
+		fmt.Printf("%s No pane to nudge (agent will discover work via gt prime)\n", style.Dim.Render("○"))
+		return nil
+	}
+
 	t := tmux.NewTmux()
 	if err := t.NudgePane(targetPane, prompt); err != nil {
 		// Graceful fallback for no-tmux mode

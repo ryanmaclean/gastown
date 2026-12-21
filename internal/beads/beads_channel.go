@@ -322,8 +322,7 @@ func (b *Beads) UpdateChannelStatus(name, status string) error {
 // DeleteChannelBead permanently deletes a channel bead.
 func (b *Beads) DeleteChannelBead(name string) error {
 	id := ChannelBeadID(name)
-	_, err := b.run("delete", id, "--hard", "--force")
-	return err
+	return b.deleteBead(id)
 }
 
 // ListChannelBeads returns all channel beads.
@@ -400,7 +399,7 @@ func (b *Beads) EnforceChannelRetention(name string) error {
 
 	// Query messages in this channel (oldest first)
 	out, err := b.run("list",
-		"--type=message",
+		"--label=gt:message",
 		"--label=channel:"+name,
 		"--json",
 		"--limit=0",
@@ -471,7 +470,7 @@ func (b *Beads) PruneAllChannels() (int, error) {
 
 		// Get messages with timestamps
 		out, err := b.run("list",
-			"--type=message",
+			"--label=gt:message",
 			"--label=channel:"+name,
 			"--json",
 			"--limit=0",

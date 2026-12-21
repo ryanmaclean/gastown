@@ -2,27 +2,83 @@
 package beads
 
 import (
-	"fmt"
 	"strings"
 )
 
-// FindMRForBranch searches for an existing merge-request bead for the given branch.
+// FindMRForBranch searches for an open merge-request bead for the given branch.
 // Returns the MR bead if found, nil if not found.
 // This enables idempotent `gt done` - if an MR already exists, we skip creation.
 func (b *Beads) FindMRForBranch(branch string) (*Issue, error) {
-	// List all merge-request beads (open status only - closed MRs are already processed)
-	issues, err := b.List(ListOptions{
-		Status: "open",
+	return b.findMRForBranch(branch, true)
+}
+
+// FindMRForBranchAny searches for a merge-request bead for the given branch
+// across all statuses (open and closed). Used by recovery checks to determine
+// if work was ever submitted to the merge queue. See #1035.
+func (b *Beads) FindMRForBranchAny(branch string) (*Issue, error) {
+	return b.findMRForBranch(branch, false)
+}
+
+// FindMRForBranchAndSHA searches for an open merge-request bead matching both
+// the branch name AND the commit SHA. This is the correct dedup key: two MRs
+// from the same branch but with different commit SHAs are distinct submissions
+// (e.g., polecat fixed a gate failure and re-pushed). See GH#3032.
+//
+// Returns nil if no MR matches both branch and SHA. Callers should create a
+// new MR in that case and supersede old MRs for the same source issue.
+func (b *Beads) FindMRForBranchAndSHA(branch, commitSHA string) (*Issue, error) {
+	issues, err := b.ListMergeRequests(ListOptions{
+		Status: "all",
 		Label:  "gt:merge-request",
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Search for one matching this branch
-	// MR description format: "branch: <branch>\ntarget: ..."
 	branchPrefix := "branch: " + branch + "\n"
 	for _, issue := range issues {
+		if issue.Status == "closed" {
+			continue
+		}
+		if !strings.HasPrefix(issue.Description, branchPrefix) {
+			continue
+		}
+		// Branch matches — check commit SHA.
+		// If the MR has no commit_sha field (legacy), fall back to branch-only
+		// match for backward compatibility.
+		fields := ParseMRFields(issue)
+		if fields != nil && fields.CommitSHA != "" && commitSHA != "" {
+			if fields.CommitSHA != commitSHA {
+				// Same branch but different SHA — this is a stale MR.
+				// Don't return it; caller will create a new MR and supersede.
+				continue
+			}
+		}
+		return issue, nil
+	}
+
+	return nil, nil
+}
+
+// findMRForBranch searches the wisps table (Dolt) for a merge-request
+// bead matching the given branch.
+// Uses status=all which includes all issue statuses with full descriptions.
+// Ephemeral=true routes to the wisps table where MR beads live (GH#2446).
+// When skipClosed is true, closed beads are excluded (for open-MR checks).
+func (b *Beads) findMRForBranch(branch string, skipClosed bool) (*Issue, error) {
+	branchPrefix := "branch: " + branch + "\n"
+
+	issues, err := b.ListMergeRequests(ListOptions{
+		Status: "all",
+		Label:  "gt:merge-request",
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, issue := range issues {
+		if skipClosed && issue.Status == "closed" {
+			continue
+		}
 		if strings.HasPrefix(issue.Description, branchPrefix) {
 			return issue, nil
 		}
@@ -31,15 +87,32 @@ func (b *Beads) FindMRForBranch(branch string) (*Issue, error) {
 	return nil, nil
 }
 
-// AddGateWaiter registers an agent as a waiter on a gate bead.
-// When the gate closes, the waiter will receive a wake notification via gt gate wake.
-// The waiter is typically the polecat's address (e.g., "gastown/polecats/Toast").
-func (b *Beads) AddGateWaiter(gateID, waiter string) error {
-	// Use bd gate add-waiter to register the waiter on the gate
-	// This adds the waiter to the gate's native waiters field
-	_, err := b.run("gate", "add-waiter", gateID, waiter)
+// FindOpenMRsForIssue returns all open merge-request beads whose source_issue
+// matches the given issue ID. Used to find prior attempts when re-dispatching
+// an issue and to supersede old MRs when a new one is created.
+func (b *Beads) FindOpenMRsForIssue(issueID string) ([]*Issue, error) {
+	issues, err := b.ListMergeRequests(ListOptions{
+		Status: "open",
+		Label:  "gt:merge-request",
+	})
 	if err != nil {
-		return fmt.Errorf("adding gate waiter: %w", err)
+		return nil, err
 	}
-	return nil
+
+	var matches []*Issue
+	for _, issue := range issues {
+		if MatchesMRSourceIssue(issue.Description, issueID) {
+			matches = append(matches, issue)
+		}
+	}
+	return matches, nil
+}
+
+// MatchesMRSourceIssue returns true if the MR description contains a
+// source_issue field matching the given issue ID exactly. The trailing
+// newline in the needle prevents partial ID matches (e.g., "gt-abc"
+// must not match "gt-abcdef").
+func MatchesMRSourceIssue(description, issueID string) bool {
+	needle := "source_issue: " + issueID + "\n"
+	return strings.Contains(description, needle)
 }

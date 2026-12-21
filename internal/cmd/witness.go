@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/tmux"
 	"github.com/steveyegge/gastown/internal/witness"
@@ -59,8 +59,7 @@ sandboxes). There is no "idle" state - polecats either have work or don't exist.
 Examples:
   gt witness start greenplace
   gt witness start greenplace --agent codex
-  gt witness start greenplace --env ANTHROPIC_MODEL=claude-3-haiku
-  gt witness start greenplace --foreground`,
+  gt witness start greenplace --env ANTHROPIC_MODEL=claude-3-haiku`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWitnessStart,
 }
@@ -122,6 +121,7 @@ Examples:
 func init() {
 	// Start flags
 	witnessStartCmd.Flags().BoolVar(&witnessForeground, "foreground", false, "Run in foreground (default: background)")
+	_ = witnessStartCmd.Flags().MarkHidden("foreground")
 	witnessStartCmd.Flags().StringVar(&witnessAgentOverride, "agent", "", "Agent alias to run the Witness with (overrides town default)")
 	witnessStartCmd.Flags().StringArrayVar(&witnessEnvOverrides, "env", nil, "Environment variable override (KEY=VALUE, can be repeated)")
 
@@ -156,9 +156,16 @@ func getWitnessManager(rigName string) (*witness.Manager, error) {
 func runWitnessStart(cmd *cobra.Command, args []string) error {
 	rigName := args[0]
 
+	if err := checkRigNotParkedOrDocked(rigName); err != nil {
+		return err
+	}
+
 	mgr, err := getWitnessManager(rigName)
 	if err != nil {
 		return err
+	}
+	if witnessForeground {
+		return fmt.Errorf("foreground mode is deprecated; use background mode (remove --foreground flag)")
 	}
 
 	fmt.Printf("Starting witness for %s...\n", rigName)
@@ -170,12 +177,6 @@ func runWitnessStart(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 		return fmt.Errorf("starting witness: %w", err)
-	}
-
-	if witnessForeground {
-		fmt.Printf("%s Note: Foreground mode no longer runs patrol loop\n", style.Dim.Render("⚠"))
-		fmt.Printf("  %s\n", style.Dim.Render("Patrol logic is now handled by mol-witness-patrol molecule"))
-		return nil
 	}
 
 	fmt.Printf("%s Witness started for %s\n", style.Bold.Render("✓"), rigName)
@@ -287,7 +288,7 @@ func runWitnessStatus(cmd *cobra.Command, args []string) error {
 
 // witnessSessionName returns the tmux session name for a rig's witness.
 func witnessSessionName(rigName string) string {
-	return fmt.Sprintf("gt-%s-witness", rigName)
+	return session.WitnessSessionName(session.PrefixFor(rigName))
 }
 
 func runWitnessAttach(cmd *cobra.Command, args []string) error {
@@ -323,21 +324,16 @@ func runWitnessAttach(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Started witness session for %s\n", rigName)
 	}
 
-	// Attach to the session
-	tmuxPath, err := exec.LookPath("tmux")
-	if err != nil {
-		return fmt.Errorf("tmux not found: %w", err)
-	}
-
-	attachCmd := exec.Command(tmuxPath, "attach-session", "-t", sessionName)
-	attachCmd.Stdin = os.Stdin
-	attachCmd.Stdout = os.Stdout
-	attachCmd.Stderr = os.Stderr
-	return attachCmd.Run()
+	// Attach to the session (socket-aware: uses the town's tmux socket).
+	return attachToTmuxSession(sessionName)
 }
 
 func runWitnessRestart(cmd *cobra.Command, args []string) error {
 	rigName := args[0]
+
+	if err := checkRigNotParkedOrDocked(rigName); err != nil {
+		return err
+	}
 
 	mgr, err := getWitnessManager(rigName)
 	if err != nil {

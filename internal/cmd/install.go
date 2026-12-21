@@ -1,22 +1,29 @@
 package cmd
 
 import (
-	"github.com/steveyegge/gastown/internal/cli"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/beads"
+	"github.com/steveyegge/gastown/internal/cli"
 	"github.com/steveyegge/gastown/internal/config"
-	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deps"
+	"github.com/steveyegge/gastown/internal/doltserver"
 	"github.com/steveyegge/gastown/internal/formula"
+	"github.com/steveyegge/gastown/internal/hooks"
+	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/shell"
 	"github.com/steveyegge/gastown/internal/state"
 	"github.com/steveyegge/gastown/internal/style"
@@ -36,6 +43,8 @@ var (
 	installPublic     bool
 	installShell      bool
 	installWrappers   bool
+	installSupervisor bool
+	installDoltPort   int
 )
 
 var installCmd = &cobra.Command{
@@ -62,13 +71,15 @@ Examples:
   gt install ~/gt --git                        # Also init git with .gitignore
   gt install ~/gt --github=user/repo           # Create private GitHub repo (default)
   gt install ~/gt --github=user/repo --public  # Create public GitHub repo
-  gt install ~/gt --shell                      # Install shell integration (sets GT_TOWN_ROOT/GT_RIG)`,
-	Args: cobra.MaximumNArgs(1),
-	RunE: runInstall,
+  gt install ~/gt --shell                      # Install shell integration (sets GT_TOWN_ROOT/GT_RIG)
+  gt install ~/gt --supervisor                 # Configure launchd/systemd for daemon auto-restart`,
+	Args:         cobra.MaximumNArgs(1),
+	RunE:         runInstall,
+	SilenceUsage: true,
 }
 
 func init() {
-	installCmd.Flags().BoolVarP(&installForce, "force", "f", false, "Overwrite existing HQ")
+	installCmd.Flags().BoolVarP(&installForce, "force", "f", false, "Re-run install in existing HQ (preserves town.json and rigs.json)")
 	installCmd.Flags().StringVarP(&installName, "name", "n", "", "Town name (defaults to directory name)")
 	installCmd.Flags().StringVar(&installOwner, "owner", "", "Owner email for entity identity (defaults to git config user.email)")
 	installCmd.Flags().StringVar(&installPublicName, "public-name", "", "Public display name (defaults to town name)")
@@ -77,7 +88,9 @@ func init() {
 	installCmd.Flags().StringVar(&installGitHub, "github", "", "Create GitHub repo (format: owner/repo, private by default)")
 	installCmd.Flags().BoolVar(&installPublic, "public", false, "Make GitHub repo public (use with --github)")
 	installCmd.Flags().BoolVar(&installShell, "shell", false, "Install shell integration (sets GT_TOWN_ROOT/GT_RIG env vars)")
-	installCmd.Flags().BoolVar(&installWrappers, "wrappers", false, "Install gt-codex/gt-opencode wrapper scripts to ~/bin/")
+	installCmd.Flags().BoolVar(&installWrappers, "wrappers", false, "Install gt-codex/gt-gemini/gt-opencode wrapper scripts to ~/bin/")
+	installCmd.Flags().BoolVar(&installSupervisor, "supervisor", false, "Configure launchd/systemd for daemon auto-restart")
+	installCmd.Flags().IntVar(&installDoltPort, "dolt-port", 0, "Dolt SQL server port (default 3307; set when another instance owns the default port)")
 	rootCmd.AddCommand(installCmd)
 }
 
@@ -115,7 +128,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 			if err := wrappers.Install(); err != nil {
 				return fmt.Errorf("installing wrapper scripts: %w", err)
 			}
-			fmt.Printf("✓ Installed gt-codex and gt-opencode to %s\n", wrappers.BinDir())
+			fmt.Printf("✓ Installed gt-codex, gt-gemini, and gt-opencode to %s\n", wrappers.BinDir())
 			return nil
 		}
 		return fmt.Errorf("directory is already a Gas Town HQ (use --force to reinitialize)")
@@ -134,6 +147,52 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	if !installNoBeads {
 		if err := deps.EnsureBeads(true); err != nil {
 			return fmt.Errorf("beads dependency check failed: %w", err)
+		}
+		if err := ensureInstallDoltReady(); err != nil {
+			return err
+		}
+
+		// Preflight: ensure dolt identity before any workspace mutations.
+		// This prevents a partial install that can't be retried without --force.
+		if err := doltserver.EnsureDoltIdentity(); err != nil {
+			return fmt.Errorf("dolt identity setup failed (required for beads): %w\n\nTo fix, run:\n  dolt config --global --add user.name \"Your Name\"\n  dolt config --global --add user.email \"you@example.com\"", err)
+		}
+
+		// Preflight: check Dolt port availability before creating any files.
+		// A port conflict would leave a partial install that needs --force to retry.
+		port := doltserver.DefaultPort
+		if installDoltPort != 0 {
+			port = installDoltPort
+			os.Setenv("GT_DOLT_PORT", strconv.Itoa(port))
+		} else if p := os.Getenv("GT_DOLT_PORT"); p != "" {
+			if envPort, err := strconv.Atoi(p); err == nil {
+				port = envPort
+			}
+		}
+		externalTestDolt := useExternalTestDoltServer(port)
+		if err := doltserver.CheckPortAvailable(port); err != nil {
+			// Port is in use — but if a Dolt server is already running
+			// for this same town, we can reuse it instead of starting a new one.
+			if canReuseInstallDoltServer(absPath, port) || externalTestDolt {
+				fmt.Printf("   %s Using existing Dolt server on port %d\n",
+					style.Dim.Render("ℹ"), port)
+			} else {
+				pid, dataDir := doltserver.PortHolder(port)
+				msg := fmt.Sprintf("Dolt port %d is already in use", port)
+				if pid > 0 && dataDir != "" {
+					msg += fmt.Sprintf("\nPort is held by dolt PID %d serving %s", pid, dataDir)
+				} else if pid > 0 {
+					msg += fmt.Sprintf("\nPort is held by PID %d", pid)
+				}
+				msg += "\n\nAnother Gas Town instance is using this port. Specify a free port:"
+				origArgs := strings.Join(os.Args[1:], " ")
+				if freePort := doltserver.FindFreePort(port + 1); freePort > 0 {
+					msg += fmt.Sprintf("\n\n  gt %s --dolt-port %d", origArgs, freePort)
+				} else {
+					msg += fmt.Sprintf("\n\n  gt %s --dolt-port <port>", origArgs)
+				}
+				return fmt.Errorf("%s", msg)
+			}
 		}
 	}
 
@@ -167,41 +226,47 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		publicName = townName
 	}
 
-	// Create town.json in mayor/
-	townConfig := &config.TownConfig{
-		Type:       "town",
-		Version:    config.CurrentTownVersion,
-		Name:       townName,
-		Owner:      owner,
-		PublicName: publicName,
-		CreatedAt:  time.Now(),
-	}
+	// Create town.json in mayor/ (only if it doesn't already exist).
 	townPath := filepath.Join(mayorDir, "town.json")
-	if err := config.SaveTownConfig(townPath, townConfig); err != nil {
-		return fmt.Errorf("writing town.json: %w", err)
-	}
-	fmt.Printf("   ✓ Created mayor/town.json\n")
-
-	// Create rigs.json in mayor/
-	rigsConfig := &config.RigsConfig{
-		Version: config.CurrentRigsVersion,
-		Rigs:    make(map[string]config.RigEntry),
-	}
-	rigsPath := filepath.Join(mayorDir, "rigs.json")
-	if err := config.SaveRigsConfig(rigsPath, rigsConfig); err != nil {
-		return fmt.Errorf("writing rigs.json: %w", err)
-	}
-	fmt.Printf("   ✓ Created mayor/rigs.json\n")
-
-	// Create Mayor CLAUDE.md at mayor/ (Mayor's canonical home)
-	// NOTE: Role-specific CLAUDE.md stays in mayor/, but a generic identity anchor
-	// is also created at the town root (see createTownRootCLAUDEmd below).
-	if created, err := createMayorCLAUDEmd(mayorDir, absPath); err != nil {
-		fmt.Printf("   %s Could not create CLAUDE.md: %v\n", style.Dim.Render("⚠"), err)
-	} else if created {
-		fmt.Printf("   ✓ Created mayor/CLAUDE.md\n")
+	if townInfo, err := os.Stat(townPath); os.IsNotExist(err) {
+		townConfig := &config.TownConfig{
+			Type:       "town",
+			Version:    config.CurrentTownVersion,
+			Name:       townName,
+			Owner:      owner,
+			PublicName: publicName,
+			CreatedAt:  time.Now(),
+		}
+		if err := config.SaveTownConfig(townPath, townConfig); err != nil {
+			return fmt.Errorf("writing town.json: %w", err)
+		}
+		fmt.Printf("   ✓ Created mayor/town.json\n")
+	} else if err != nil {
+		return fmt.Errorf("checking town.json: %w", err)
+	} else if !townInfo.Mode().IsRegular() {
+		return fmt.Errorf("town.json exists but is not a regular file")
 	} else {
-		fmt.Printf("   ✓ Preserved existing mayor/CLAUDE.md\n")
+		fmt.Printf("   • mayor/town.json already exists, preserving\n")
+	}
+
+	// Create rigs.json in mayor/ (only if it doesn't already exist).
+	// Re-running install must NOT clobber existing rig registrations.
+	rigsPath := filepath.Join(mayorDir, "rigs.json")
+	if rigsInfo, err := os.Stat(rigsPath); os.IsNotExist(err) {
+		rigsConfig := &config.RigsConfig{
+			Version: config.CurrentRigsVersion,
+			Rigs:    make(map[string]config.RigEntry),
+		}
+		if err := config.SaveRigsConfig(rigsPath, rigsConfig); err != nil {
+			return fmt.Errorf("writing rigs.json: %w", err)
+		}
+		fmt.Printf("   ✓ Created mayor/rigs.json\n")
+	} else if err != nil {
+		return fmt.Errorf("checking rigs.json: %w", err)
+	} else if !rigsInfo.Mode().IsRegular() {
+		return fmt.Errorf("rigs.json exists but is not a regular file")
+	} else {
+		fmt.Printf("   • mayor/rigs.json already exists, preserving\n")
 	}
 
 	// Create a generic CLAUDE.md at the town root as an identity anchor.
@@ -210,12 +275,12 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	// the town git tree (Mayor, Deacon) always get a baseline identity reminder.
 	// It is NOT role-specific — role context comes from gt prime.
 	// Crew/polecats have their own nested git repos and won't inherit this.
-	if created, err := createTownRootCLAUDEmd(absPath); err != nil {
-		fmt.Printf("   %s Could not create CLAUDE.md at town root: %v\n", style.Dim.Render("⚠"), err)
+	if created, err := createTownRootAgentMDs(absPath); err != nil {
+		fmt.Printf("   %s Could not create agent MDs at town root: %v\n", style.Dim.Render("⚠"), err)
 	} else if created {
-		fmt.Printf("   ✓ Created CLAUDE.md (town root identity anchor)\n")
+		fmt.Printf("   ✓ Created CLAUDE.md + AGENTS.md (town root identity anchor)\n")
 	} else {
-		fmt.Printf("   ✓ Preserved existing CLAUDE.md (town root identity anchor)\n")
+		fmt.Printf("   ✓ Preserved existing CLAUDE.md + AGENTS.md (town root identity anchor)\n")
 	}
 
 	// Create mayor settings (mayor runs from ~/gt/mayor/)
@@ -227,7 +292,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("   %s Could not create mayor directory: %v\n", style.Dim.Render("⚠"), err)
 	} else {
 		mayorRuntimeConfig := config.ResolveRoleAgentConfig("mayor", absPath, mayorDir)
-		if err := runtime.EnsureSettingsForRole(mayorDir, "mayor", mayorRuntimeConfig); err != nil {
+		if err := runtime.EnsureSettingsForRole(mayorDir, mayorDir, "mayor", mayorRuntimeConfig); err != nil {
 			fmt.Printf("   %s Could not create mayor settings: %v\n", style.Dim.Render("⚠"), err)
 		} else {
 			fmt.Printf("   ✓ Created mayor/.claude/settings.json\n")
@@ -240,7 +305,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("   %s Could not create deacon directory: %v\n", style.Dim.Render("⚠"), err)
 	} else {
 		deaconRuntimeConfig := config.ResolveRoleAgentConfig("deacon", absPath, deaconDir)
-		if err := runtime.EnsureSettingsForRole(deaconDir, "deacon", deaconRuntimeConfig); err != nil {
+		if err := runtime.EnsureSettingsForRole(deaconDir, deaconDir, "deacon", deaconRuntimeConfig); err != nil {
 			fmt.Printf("   %s Could not create deacon settings: %v\n", style.Dim.Render("⚠"), err)
 		} else {
 			fmt.Printf("   ✓ Created deacon/.claude/settings.json\n")
@@ -284,24 +349,56 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	// Town beads (hq- prefix) stores mayor mail, cross-rig coordination, and handoffs.
 	// Rig beads are separate and have their own prefixes.
 	if !installNoBeads {
+		port := doltserver.DefaultConfig(absPath).Port
+		externalTestDolt := useExternalTestDoltServer(port)
+
+		// Set up Dolt: identity → init-rig hq → server start.
+		// This ordering works because InitRig falls through to `dolt init`
+		// when the server isn't running yet.
+		// Identity was verified in preflight above.
+		// Create HQ database before starting server.
+		if !externalTestDolt {
+			if _, _, err := doltserver.InitRig(absPath, "hq"); err != nil {
+				return fmt.Errorf("initializing HQ Dolt database: %w", err)
+			}
+
+			// Start the Dolt server — bd commands need a running server.
+			// The server stays running after install (it's lightweight infrastructure,
+			// like a database). Stop it with 'gt dolt stop' when not needed.
+			if err := doltserver.Start(absPath); err != nil {
+				if !strings.Contains(err.Error(), "already running") {
+					return fmt.Errorf("starting Dolt server for beads: %w", err)
+				}
+			}
+		}
+
 		if err := initTownBeads(absPath); err != nil {
-			fmt.Printf("   %s Could not initialize town beads: %v\n", style.Dim.Render("⚠"), err)
+			return fmt.Errorf("initializing town beads: %w", err)
 		} else {
 			fmt.Printf("   ✓ Initialized .beads/ (town-level beads with hq- prefix)\n")
+		}
 
-			// Provision embedded formulas to .beads/formulas/
-			if count, err := formula.ProvisionFormulas(absPath); err != nil {
-				// Non-fatal: formulas are optional, just convenience
-				fmt.Printf("   %s Could not provision formulas: %v\n", style.Dim.Render("⚠"), err)
-			} else if count > 0 {
-				fmt.Printf("   ✓ Provisioned %d formulas\n", count)
-			}
+		// Provision embedded formulas to .beads/formulas/ even when beads init emitted
+		// warnings. Formula files are static assets and don't require a healthy DB.
+		if count, err := formula.ProvisionFormulas(absPath); err != nil {
+			// Non-fatal: formulas are optional, just convenience
+			fmt.Printf("   %s Could not provision formulas: %v\n", style.Dim.Render("⚠"), err)
+		} else if count > 0 {
+			fmt.Printf("   ✓ Provisioned %d formulas\n", count)
 		}
 
 		// Create town-level agent beads (Mayor, Deacon).
 		// These use hq- prefix and are stored in town beads for cross-rig coordination.
 		if err := initTownAgentBeads(absPath); err != nil {
 			fmt.Printf("   %s Could not create town-level agent beads: %v\n", style.Dim.Render("⚠"), err)
+		}
+
+		// Set beads routing mode to explicit (required by gt doctor).
+		routingCmd := exec.Command("bd", "config", "set", "routing.mode", "explicit")
+		routingCmd.Dir = absPath
+		routingCmd.Env = withBeadsDirEnv(filepath.Join(absPath, ".beads"))
+		if out, err := routingCmd.CombinedOutput(); err != nil {
+			fmt.Printf("   %s Could not set routing.mode: %s\n", style.Dim.Render("⚠"), strings.TrimSpace(string(out)))
 		}
 	}
 
@@ -334,6 +431,19 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("   ✓ Created .claude/commands/ (slash commands for all agents)\n")
 	}
 
+	// Sync hooks to generate .claude/settings.json files for all targets.
+	if targets, err := hooks.DiscoverTargets(absPath); err == nil {
+		synced := 0
+		for _, target := range targets {
+			if _, err := syncTarget(target, false); err == nil {
+				synced++
+			}
+		}
+		if synced > 0 {
+			fmt.Printf("   ✓ Synced %d hook target(s)\n", synced)
+		}
+	}
+
 	if installShell {
 		fmt.Println()
 		if err := shell.Install(); err != nil {
@@ -357,6 +467,16 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Configure supervisor (launchd/systemd) for daemon auto-restart
+	if installSupervisor {
+		fmt.Println()
+		if msg, err := templates.ProvisionSupervisor(absPath); err != nil {
+			fmt.Printf("   %s Could not configure supervisor: %v\n", style.Dim.Render("⚠"), err)
+		} else {
+			fmt.Printf("   ✓ %s\n", msg)
+		}
+	}
+
 	fmt.Printf("\n%s HQ created successfully!\n", style.Bold.Render("✓"))
 	fmt.Println()
 	fmt.Println("Next steps:")
@@ -370,30 +490,134 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  %d. (Optional) Configure agents: %s\n", step, style.Dim.Render("gt config agent list"))
 	step++
 	fmt.Printf("  %d. Enter the Mayor's office: %s\n", step, style.Dim.Render("gt mayor attach"))
+	fmt.Println()
+	if !installNoBeads {
+		fmt.Printf("Note: Dolt server is running (stop with %s)\n", style.Dim.Render("gt dolt stop"))
+	}
 
 	return nil
 }
 
-// createTownRootCLAUDEmd creates a minimal, non-role-specific CLAUDE.md at the
-// town root. Claude Code rebases its CWD to the git root (~/gt/), so role-specific
-// CLAUDE.md files in subdirectories (mayor/, deacon/) are not loaded. This file
-// provides a baseline identity anchor that survives compaction.
+func ensureInstallDoltReady() error {
+	status, version, detail := deps.CheckDolt()
+	return formatInstallDoltError(status, version, detail, goruntime.GOOS)
+}
+
+const installDoltServerProbeTimeout = 2 * time.Second
+
+func canReuseInstallDoltServer(townRoot string, port int) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), installDoltServerProbeTimeout)
+	defer cancel()
+
+	probeTimeout := installDoltServerProbeTimeout.String()
+	// wa-d6f: socket-first probe DSN (TCP fallback) — even the install
+	// pre-flight should avoid TIME_WAIT churn when the server is up.
+	dsn := buildDoltDSN("root", port, "", dsnOpts{
+		Timeout:      probeTimeout,
+		ReadTimeout:  probeTimeout,
+		WriteTimeout: probeTimeout,
+	})
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return false
+	}
+
+	// Only reuse a server that already belongs to this town. A random
+	// MySQL-compatible service or another town's Dolt server on the same port
+	// must remain a preflight failure; otherwise install can mutate the target
+	// and then fail during bd init.
+	databases, err := doltserver.ListDatabases(townRoot)
+	if err != nil || len(databases) == 0 {
+		return false
+	}
+	legitimate, err := doltserver.VerifyServerDataDir(townRoot)
+	return err == nil && legitimate
+}
+
+func useExternalTestDoltServer(port int) bool {
+	if os.Getenv("GT_TEST_EXTERNAL_DOLT") == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), installDoltServerProbeTimeout)
+	defer cancel()
+
+	probeTimeout := installDoltServerProbeTimeout.String()
+	dsn := fmt.Sprintf("root:@tcp(127.0.0.1:%d)/?timeout=%s&readTimeout=%s&writeTimeout=%s",
+		port, probeTimeout, probeTimeout, probeTimeout)
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	return db.PingContext(ctx) == nil
+}
+
+func formatInstallDoltError(status deps.DoltStatus, version, detail, goos string) error {
+	switch status {
+	case deps.DoltOK:
+		return nil
+	case deps.DoltNotFound:
+		return fmt.Errorf("dolt is required for gt install with beads enabled but was not found in PATH.\n\nInstall Dolt:\n  %s\n\nTo create an HQ without beads, rerun with --no-beads.\nMore install options: %s", doltInstallHint(goos), deps.DoltInstallURL)
+	case deps.DoltTooOld:
+		return fmt.Errorf("dolt %s is too old for gt install with beads enabled (minimum: %s).\n\nUpgrade Dolt:\n  %s\n\nTo create an HQ without beads, rerun with --no-beads.", version, deps.MinDoltVersion, doltUpgradeHint(goos))
+	case deps.DoltExecFailed:
+		if detail == "" {
+			detail = "no diagnostic output"
+		}
+		return fmt.Errorf("'dolt version' failed, so gt install cannot verify the Dolt dependency required for beads.\n\nDetail: %s\n\nReinstall Dolt:\n  %s\n\nTo create an HQ without beads, rerun with --no-beads.", detail, doltReinstallHint(goos))
+	case deps.DoltUnknown:
+		if detail == "" {
+			detail = "no version output"
+		}
+		return fmt.Errorf("dolt version could not be parsed, so gt install cannot verify the Dolt dependency required for beads.\n\nDetail: %s\n\nReinstall Dolt:\n  %s\n\nTo create an HQ without beads, rerun with --no-beads.", detail, doltReinstallHint(goos))
+	default:
+		return fmt.Errorf("dolt dependency check failed with unknown status %d.\n\nTo create an HQ without beads, rerun with --no-beads.", status)
+	}
+}
+
+func doltInstallHint(goos string) string {
+	if goos == "darwin" {
+		return "brew install dolt"
+	}
+	return "Install Dolt from " + deps.DoltInstallURL
+}
+
+func doltUpgradeHint(goos string) string {
+	if goos == "darwin" {
+		return "brew upgrade dolt"
+	}
+	return "Upgrade Dolt using your package manager or reinstall from " + deps.DoltInstallURL
+}
+
+func doltReinstallHint(goos string) string {
+	if goos == "darwin" {
+		return "brew reinstall dolt"
+	}
+	return "Reinstall Dolt from " + deps.DoltInstallURL
+}
+
+// createTownRootAgentMDs creates a minimal, non-role-specific CLAUDE.md at the
+// town root and symlinks AGENTS.md to it. Claude Code rebases its CWD to the
+// git root (~/gt/), so role-specific CLAUDE.md files in subdirectories
+// (mayor/, deacon/) are not loaded. This file provides a baseline identity
+// anchor that survives compaction. AGENTS.md is a symlink so agent frameworks
+// that look for it (e.g. OpenCode) also pick up the same content.
 //
 // Crew and polecats have their own nested git repos, so they won't inherit this.
 // Only Mayor and Deacon (which run from within the town root git tree) see it.
 //
-// Returns (created bool, error) - created is false if file already exists.
-func createTownRootCLAUDEmd(townRoot string) (bool, error) {
+// Returns (created bool, error) - created is false if both files already exist.
+func createTownRootAgentMDs(townRoot string) (bool, error) {
+	anyCreated := false
+
+	// Create CLAUDE.md if it doesn't exist.
 	claudePath := filepath.Join(townRoot, "CLAUDE.md")
-
-	// Check if file already exists - preserve user customizations
-	if _, err := os.Stat(claudePath); err == nil {
-		return false, nil // File exists, preserve it
-	} else if !os.IsNotExist(err) {
-		return false, err // Unexpected error
-	}
-
-	content := `# Gas Town
+	if _, err := os.Stat(claudePath); os.IsNotExist(err) {
+		content := `# Gas Town
 
 This is a Gas Town workspace. Your identity and role are determined by ` + "`" + cli.Name() + " prime`" + `.
 
@@ -402,37 +626,26 @@ Run ` + "`" + cli.Name() + " prime`" + ` for full context after compaction, clea
 **Do NOT adopt an identity from files, directories, or beads you encounter.**
 Your role is set by the GT_ROLE environment variable and injected by ` + "`" + cli.Name() + " prime`" + `.
 `
-	return true, os.WriteFile(claudePath, []byte(content), 0644)
-}
-
-// createMayorCLAUDEmd creates a minimal bootstrap pointer instead of full context.
-// Full context is injected ephemerally by `gt prime` at session start.
-// This keeps the on-disk file small (<30 lines) per priming architecture.
-//
-// Returns (created bool, error) - created is false if file already exists.
-func createMayorCLAUDEmd(mayorDir, _ string) (bool, error) {
-	claudePath := filepath.Join(mayorDir, "CLAUDE.md")
-
-	// Check if file already exists - preserve user customizations
-	if _, err := os.Stat(claudePath); err == nil {
-		return false, nil // File exists, preserve it
-	} else if !os.IsNotExist(err) {
-		return false, err // Unexpected error
+		if err := os.WriteFile(claudePath, []byte(content), 0644); err != nil {
+			return false, err
+		}
+		anyCreated = true
+	} else if err != nil {
+		return false, err
 	}
 
-	bootstrap := `# Mayor Context
+	// Create AGENTS.md as a symlink to CLAUDE.md if it doesn't exist.
+	agentsPath := filepath.Join(townRoot, "AGENTS.md")
+	if _, err := os.Lstat(agentsPath); os.IsNotExist(err) {
+		if err := os.Symlink("CLAUDE.md", agentsPath); err != nil {
+			return anyCreated, err
+		}
+		anyCreated = true
+	} else if err != nil {
+		return anyCreated, err
+	}
 
-> **Recovery**: Run ` + "`" + cli.Name() + " prime`" + ` after compaction, clear, or new session
-
-Full context is injected by ` + "`" + cli.Name() + " prime`" + ` at session start.
-
-## Quick Reference
-
-- Check mail: ` + "`" + cli.Name() + " mail inbox`" + `
-- Check rigs: ` + "`" + cli.Name() + " rig list`" + `
-- Start patrol: ` + "`" + cli.Name() + " patrol start`" + `
-`
-	return true, os.WriteFile(claudePath, []byte(bootstrap), 0644)
+	return anyCreated, nil
 }
 
 func writeJSON(path string, data interface{}) error {
@@ -443,12 +656,68 @@ func writeJSON(path string, data interface{}) error {
 	return os.WriteFile(path, content, 0644)
 }
 
+// buildBdInitArgs returns the arguments for `bd init` including the correct
+// --server-port derived from the town's Dolt configuration.
+func buildBdInitArgs(townPath string) []string {
+	cfg := bdInitDoltConfig(townPath)
+	// gt install --force preserves town state; bd reinit flags would destroy town beads.
+	return []string{"init", "--prefix", "hq", "--server",
+		"--server-port", strconv.Itoa(cfg.Port)}
+}
+
+func bdInitDoltConfig(townPath string) *doltserver.Config {
+	cfg := doltserver.DefaultConfig(townPath)
+	// bd init targets durable town configuration. Keep non-endpoint defaults from
+	// DefaultConfig, but do not let ambient endpoint env override target config.
+	cfg.Host = ""
+	if host := config.ResolveConfiguredDoltHost(townPath); host != "" {
+		cfg.Host = host
+	}
+	cfg.Port = doltserver.DefaultPort
+	if port := config.ResolveConfiguredDoltPort(townPath); port > 0 {
+		cfg.Port = port
+	}
+	return cfg
+}
+
 // initTownBeads initializes town-level beads database using bd init.
 // Town beads use the "hq-" prefix for mayor mail and cross-rig coordination.
+// Uses Dolt backend in server mode (Gas Town requires a running Dolt sql-server).
 func initTownBeads(townPath string) error {
-	// Run: bd init --prefix hq
-	cmd := exec.Command("bd", "init", "--prefix", "hq")
+	// Dolt server is required — wait for it to accept queries before proceeding.
+	// The server may have just been started by gt install and TCP reachability
+	// alone is not sufficient; we need MySQL protocol readiness.
+	cfg := bdInitDoltConfig(townPath)
+	// wa-d6f: socket-first DSN (TCP fallback) — same rationale.
+	dsn := buildDoltDSNFromConfig(cfg, "", dsnOpts{})
+	var lastErr error
+	for attempt := 0; attempt < 20; attempt++ {
+		db, err := sql.Open("mysql", dsn)
+		if err == nil {
+			err = db.Ping()
+			db.Close()
+		}
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		time.Sleep(500 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("Dolt server is not ready after 10s: %w", lastErr)
+	}
+
+	// Run: bd init --prefix hq --server --server-port <port>
+	// Dolt is the only backend since bd v0.51.0; no --backend flag needed.
+	// Filter inherited BEADS_DIR so bd init targets this town, not a parent .beads.
+	// Always pass --server-port so bd connects to the correct Dolt server.
+	// bd init targets durable town config, so config.yaml beats ambient
+	// GT_DOLT_PORT that may be stale in long-lived agent sessions.
+	bdInitArgs := buildBdInitArgs(townPath)
+	cmd := exec.Command("bd", bdInitArgs...)
 	cmd.Dir = townPath
+	cmd.Env = withBeadsDirEnv(filepath.Join(townPath, ".beads"))
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -466,39 +735,36 @@ func initTownBeads(townPath string) error {
 		return fmt.Errorf("bd init succeeded but .beads directory not created (check bd daemon interference)")
 	}
 
-	// Explicitly set issue_prefix config (bd init --prefix may not persist it in newer versions).
-	prefixSetCmd := exec.Command("bd", "config", "set", "issue_prefix", "hq")
-	prefixSetCmd.Dir = townPath
-	if prefixOutput, prefixErr := prefixSetCmd.CombinedOutput(); prefixErr != nil {
-		return fmt.Errorf("bd config set issue_prefix failed: %s", strings.TrimSpace(string(prefixOutput)))
+	// Ensure metadata.json has dolt_database set (EnsureMetadata fills missing
+	// values but does not overwrite existing ones).
+	if err := doltserver.EnsureMetadata(townPath, "hq"); err != nil {
+		return fmt.Errorf("ensuring hq metadata: %w", err)
 	}
 
-	// Configure custom types for Gas Town (agent, role, rig, convoy, slot).
-	// These were extracted from beads core in v0.46.0 and now require explicit config.
-	if err := beads.EnsureCustomTypes(beadsDir); err != nil {
+	// Ensure config.yaml exists with a stable prefix for clone/adopt workflows.
+	if err := beads.EnsureConfigYAML(beadsDir, "hq"); err != nil {
+		return fmt.Errorf("ensuring config.yaml: %w", err)
+	}
+
+	// Set beads.role to maintainer (town-level beads are always maintainer-owned)
+	// without invoking old bd config/schema initialization during fresh install.
+	if err := beads.EnsureConfigYAMLValue(beadsDir, "beads.role", "maintainer"); err != nil {
+		fmt.Printf("   %s Could not set beads.role: %v\n", style.Dim.Render("⚠"), err)
+	}
+
+	// Configure custom types for Gas Town before any bd config command can force
+	// an older bd binary through legacy schema initialization.
+	if err := beads.EnsureCustomTypesConfigYAML(beadsDir); err != nil {
 		return fmt.Errorf("ensuring custom types: %w", err)
 	}
 
 	// Configure allowed_prefixes for convoy beads (hq-cv-* IDs).
 	// This allows bd create --id=hq-cv-xxx to pass prefix validation.
-	prefixCmd := exec.Command("bd", "config", "set", "allowed_prefixes", "hq,hq-cv")
-	prefixCmd.Dir = townPath
-	if prefixOutput, prefixErr := prefixCmd.CombinedOutput(); prefixErr != nil {
-		fmt.Printf("   %s Could not set allowed_prefixes: %s\n", style.Dim.Render("⚠"), strings.TrimSpace(string(prefixOutput)))
+	if err := beads.EnsureConfigYAMLValue(beadsDir, "allowed_prefixes", "hq,hq-cv"); err != nil {
+		fmt.Printf("   %s Could not set allowed_prefixes: %v\n", style.Dim.Render("⚠"), err)
 	}
 
-	// Ensure database has repository fingerprint (GH #25).
-	// This is idempotent - safe on both new and legacy (pre-0.17.5) databases.
-	// Without fingerprint, the bd daemon fails to start silently.
-	if err := ensureRepoFingerprint(townPath); err != nil {
-		// Non-fatal: fingerprint is optional for functionality, just daemon optimization
-		fmt.Printf("   %s Could not verify repo fingerprint: %v\n", style.Dim.Render("⚠"), err)
-	}
-
-	// Ensure issues.jsonl exists BEFORE creating routes.jsonl.
-	// bd init creates beads.db but not issues.jsonl in SQLite mode.
-	// If routes.jsonl is created first, bd's auto-export will write issues to routes.jsonl,
-	// corrupting it. Creating an empty issues.jsonl prevents this.
+	// Ensure issues.jsonl exists — bd expects this file for git-tracked issue data.
 	issuesJSONL := filepath.Join(townPath, ".beads", "issues.jsonl")
 	if _, err := os.Stat(issuesJSONL); os.IsNotExist(err) {
 		if err := os.WriteFile(issuesJSONL, []byte{}, 0644); err != nil {
@@ -522,29 +788,40 @@ func initTownBeads(townPath string) error {
 	return nil
 }
 
-// ensureRepoFingerprint runs bd migrate --update-repo-id to ensure the database
-// has a repository fingerprint. Legacy databases (pre-0.17.5) lack this, which
-// prevents the daemon from starting properly.
-func ensureRepoFingerprint(beadsPath string) error {
-	cmd := exec.Command("bd", "migrate", "--update-repo-id")
-	cmd.Dir = beadsPath
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("bd migrate --update-repo-id: %s", strings.TrimSpace(string(output)))
+// withBeadsDirEnv returns the hardened bd mutation environment pinned to the
+// target beads directory, with stale selectors stripped and canonical Dolt
+// endpoint aliases rebuilt from the shared helper.
+func withBeadsDirEnv(beadsDir string) []string {
+	base := os.Environ()
+	if townRoot := beads.FindTownRoot(filepath.Dir(beads.ResolveBeadsDir(beadsDir))); townRoot != "" {
+		base = config.NormalizeConfiguredDoltEnv(base, townRoot)
+		if host := config.ResolveConfiguredDoltHost(townRoot); host != "" {
+			base = beads.StripEnvKey(base, "GT_DOLT_HOST")
+			base = append(base, "GT_DOLT_HOST="+host)
+		}
+		if port := config.ResolveConfiguredDoltPort(townRoot); port > 0 {
+			base = beads.StripEnvKey(base, "GT_DOLT_PORT")
+			base = append(base, "GT_DOLT_PORT="+strconv.Itoa(port))
+		}
 	}
-	return nil
+	return beads.BuildMutationPinnedBDEnv(base, beadsDir)
 }
 
-// ensureCustomTypes registers Gas Town custom issue types with beads.
+// ensureCustomTypes registers Gas Town issue type configuration with beads.
 // Beads core only supports built-in types (bug, feature, task, etc.).
-// Gas Town needs custom types: agent, role, rig, convoy, slot.
+// Gas Town needs custom types and keeps rig out of infra/wisp storage.
 // This is idempotent - safe to call multiple times.
 func ensureCustomTypes(beadsPath string) error {
-	cmd := exec.Command("bd", "config", "set", "types.custom", constants.BeadsCustomTypes)
-	cmd.Dir = beadsPath
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("bd config set types.custom: %s", strings.TrimSpace(string(output)))
+	for _, cfg := range []struct{ key, value string }{
+		{"types.custom", constants.BeadsCustomTypes},
+		{"types.infra", constants.BeadsInfraTypes},
+	} {
+		cmd := exec.Command("bd", "config", "set", cfg.key, cfg.value)
+		cmd.Dir = beadsPath
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("bd config set %s: %s", cfg.key, strings.TrimSpace(string(output)))
+		}
 	}
 	return nil
 }
@@ -569,7 +846,7 @@ func initTownAgentBeads(townPath string) error {
 	// bd init doesn't enable "custom" issue types by default, but Gas Town uses
 	// agent beads during install and runtime. Ensure these types are enabled
 	// before attempting to create any town-level system beads.
-	if err := ensureBeadsCustomTypes(townPath, constants.BeadsCustomTypesList()); err != nil {
+	if err := beads.EnsureCustomTypesConfigYAML(beads.ResolveBeadsDir(townPath)); err != nil {
 		return err
 	}
 
@@ -593,7 +870,7 @@ func initTownAgentBeads(townPath string) error {
 
 	existingAgents, err := bd.List(beads.ListOptions{
 		Status:   "all",
-		Type:     "agent",
+		Label:    "gt:agent",
 		Priority: -1,
 	})
 	if err != nil {
@@ -631,11 +908,16 @@ func ensureBeadsCustomTypes(workDir string, types []string) error {
 		return nil
 	}
 
-	cmd := exec.Command("bd", "config", "set", "types.custom", strings.Join(types, ","))
-	cmd.Dir = workDir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("bd config set types.custom failed: %s", strings.TrimSpace(string(output)))
+	for _, cfg := range []struct{ key, value string }{
+		{"types.custom", strings.Join(types, ",")},
+		{"types.infra", constants.BeadsInfraTypes},
+	} {
+		cmd := exec.Command("bd", "config", "set", cfg.key, cfg.value)
+		cmd.Dir = workDir
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("bd config set %s failed: %s", cfg.key, strings.TrimSpace(string(output)))
+		}
 	}
 	return nil
 }
